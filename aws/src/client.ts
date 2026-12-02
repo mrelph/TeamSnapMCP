@@ -1,9 +1,10 @@
 import { TeamSnapCore, type CoreCredentials } from "../../src/api/core.js";
 import { ENDPOINTS, TOKEN_URL } from "../../src/api/endpoints.js";
 import type { ParsedItem } from "../../src/api/types.js";
+import type { TeamSnapClientLike } from "../../src/api/registry.js";
 import { loadCredentials, saveCredentials, type StoredCredentials } from "./dynamodb.js";
 
-export class TeamSnapClient {
+export class TeamSnapClient implements TeamSnapClientLike {
   private credentials: StoredCredentials | null = null;
   private readonly core: TeamSnapCore;
 

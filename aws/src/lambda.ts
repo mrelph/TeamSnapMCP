@@ -2,7 +2,7 @@ import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from "aws-lambda
 import { randomBytes } from "crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { tools } from "../../src/tools/index.js";
-import { handleToolCall } from "../../src/tools/handlers/index.js";
+import { handleDataToolCall } from "../../src/tools/handlers/data.js";
 import { TeamSnapClient as AwsTeamSnapClient } from "./client.js";
 import {
   saveCredentials,
@@ -11,7 +11,7 @@ import {
   savePendingAuth,
   consumePendingAuth,
 } from "./dynamodb.js";
-import { _setTeamSnapClient } from "../../src/api/client.js";
+import { _setTeamSnapClient } from "../../src/api/registry.js";
 import { escapeHtml } from "../../src/utils/html.js";
 import { isAuthorizedBearer } from "../../src/utils/bearer.js";
 
@@ -24,9 +24,8 @@ function ensureAwsClient(): Promise<void> {
   return awsClientReady;
 }
 
-// Override the shared singleton with AWS-backed client. Cast is safe:
-// both classes expose the same public method set (verified by parity test).
-_setTeamSnapClient(awsClient as unknown as import("../../src/api/client.js").TeamSnapClient);
+// Register the DynamoDB-backed client as the one the shared handlers use.
+_setTeamSnapClient(awsClient);
 
 const TEAMSNAP_AUTH_URL = "https://auth.teamsnap.com/oauth/authorize";
 const TEAMSNAP_TOKEN_URL = "https://auth.teamsnap.com/oauth/token";
@@ -107,7 +106,7 @@ async function handleTool(name: string, args: Record<string, unknown>, baseUrl: 
   }
 
   // All other tools delegate to shared handler router. AWS client swaps in via global init below.
-  return handleToolCall(name, args);
+  return handleDataToolCall(name, args);
 }
 
 function htmlPage(statusCode: number, title: string, message: string): APIGatewayProxyResultV2 {

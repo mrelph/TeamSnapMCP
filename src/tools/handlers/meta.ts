@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { teamsnapClient } from "../../api/client.js";
+import { teamsnapClient } from "../../api/registry.js";
 import { ENDPOINTS } from "../../api/endpoints.js";
 import { success, error, requireString, requireExactlyOne, type ToolArgs } from "./common.js";
 
