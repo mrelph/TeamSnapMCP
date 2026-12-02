@@ -35,17 +35,27 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
 
 5. **Edit `wrangler.jsonc`:** set `PUBLIC_URL` (no trailing slash) and `ALLOWED_GITHUB_LOGIN` (your GitHub username, exactly one).
 
-6. **Deploy, then add the secrets:**
+6. **Deploy, then add the secrets.** There are five: the two OAuth apps' credentials and a key that encrypts your TeamSnap tokens at rest.
 
    ```sh
    npx wrangler deploy
+   openssl rand -base64 32          # make the encryption key; keep a copy of it
+   scripts/seed-secrets.sh          # prompts for each of the five values
+   ```
+
+   Or by hand, which is all the script does:
+
+   ```sh
    npx wrangler secret put GITHUB_CLIENT_ID
    npx wrangler secret put GITHUB_CLIENT_SECRET
    npx wrangler secret put TEAMSNAP_CLIENT_ID
    npx wrangler secret put TEAMSNAP_CLIENT_SECRET
+   npx wrangler secret put TOKEN_ENCRYPTION_KEY
    ```
 
-   The first deploy creates the two KV namespaces (Wrangler 4.45 or newer provisions bindings that have no `id`). Until every setting is present the Worker answers every request with `Server is not configured: Missing configuration: …`; it never runs with an empty allowlist.
+   If you keep secrets in 1Password, see [Seeding from 1Password](#seeding-from-1password-optional).
+
+   The first deploy creates the two KV namespaces (Wrangler 4.45 or newer provisions bindings that have no `id`). Until every setting is present the Worker answers every request with `Server is not configured: Missing configuration: …`; it never runs with an empty allowlist or without an encryption key.
 
 7. **Connect a client.** Add `<PUBLIC_URL>/mcp` as a custom connector in Claude (or `claude mcp add --transport http teamsnap <PUBLIC_URL>/mcp`). You'll see this Worker's consent page, then GitHub.
 
@@ -60,8 +70,26 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
 | `TEAMSNAP_TIMEZONE` | var, optional | Viewer timezone for event times (IANA name). |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | secret | The GitHub OAuth App. |
 | `TEAMSNAP_CLIENT_ID`, `TEAMSNAP_CLIENT_SECRET` | secret | The TeamSnap application. |
+| `TOKEN_ENCRYPTION_KEY` | secret | 32 random bytes, base64. Encrypts the TeamSnap tokens stored in KV. |
 | `OAUTH_KV` | KV | OAuth clients, grants and tokens. Managed by `@cloudflare/workers-oauth-provider`; tokens are stored as hashes. |
-| `TEAMSNAP_KV` | KV | Your TeamSnap access and refresh tokens (`creds:<github id>`) and ten-minute pending sign-ins (`pending:<state>`). |
+| `TEAMSNAP_KV` | KV | Your TeamSnap access and refresh tokens (`creds:<github id>`, encrypted) and ten-minute pending sign-ins (`pending:<state>`, which hold no secret). |
+
+## Seeding from 1Password (optional)
+
+1Password can be the place you keep the five values. It is only a source for `seed-secrets.sh`: the Worker never contacts it, and nothing breaks if you stop using it.
+
+1. Create an item with one field per secret, each field named exactly as the secret: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `TEAMSNAP_CLIENT_ID`, `TEAMSNAP_CLIENT_SECRET`, `TOKEN_ENCRYPTION_KEY`. For the last one, store the output of `openssl rand -base64 32`.
+2. Sign in to the [1Password CLI](https://developer.1password.com/docs/cli/) (`op`), then:
+
+   ```sh
+   scripts/seed-secrets.sh --op-item "op://<vault>/<item>"
+   ```
+
+The script reads every value before pushing any, pipes each one to `wrangler secret put` on stdin, and prints only the names. `--only <NAME>` pushes a single secret, for rotation. `--no-op` forces the prompts even when `OP_ITEM` is set.
+
+## Rotating the encryption key
+
+Cloudflare never shows a secret back to you, so your copy of `TOKEN_ENCRYPTION_KEY` is the only one. If you replace it (or lose it and set a new one), the stored TeamSnap tokens no longer decrypt. The Worker treats that as "not connected": run `teamsnap_auth` once to link TeamSnap again. Nothing else is affected, and no data in TeamSnap is touched.
 
 ## Security model
 
@@ -69,7 +97,7 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
 - **Only one GitHub account gets a token.** The check runs at sign-in and again on every `/mcp` request, so changing `ALLOWED_GITHUB_LOGIN` cuts off tokens issued earlier. The match is on username; if you ever rename or delete that GitHub account, change the setting first, because GitHub can release old usernames to other people.
 - **Consent comes before GitHub.** Any MCP client can register itself, so the consent page shows where access will be sent and is bound to your browser by cookie; an approval posted from elsewhere is refused, as is a GitHub callback arriving in a different browser. Read the page before clicking Allow: a link to `/authorize` that you did not start is someone asking for access to your team.
 - **TeamSnap linking starts from an authenticated tool call.** `/callback/teamsnap` only accepts a single-use state that `teamsnap_auth` issued in the last ten minutes. That state travels through your chat, not a browser cookie, so treat the link like a password until you've used it.
-- **What is stored where.** The TeamSnap and GitHub client secrets are Worker secrets and are never written to KV. TeamSnap access and refresh tokens are in `TEAMSNAP_KV` without application-level encryption: anyone with access to your Cloudflare account can read them. The GitHub token is used once to read your username and discarded.
+- **What is stored where.** The client secrets and the encryption key are Worker secrets, which Cloudflare stores encrypted and never displays again. TeamSnap access and refresh tokens are in `TEAMSNAP_KV`, encrypted by the Worker with AES-256-GCM under `TOKEN_ENCRYPTION_KEY` before they are written. Each ciphertext is bound to its KV key, so it can't be copied onto another record, and a record that fails to authenticate (including a plaintext one planted in KV) is ignored. Reading the KV namespace alone therefore reveals no tokens; someone would also need the Worker secret, which means being able to deploy code to the Worker. The GitHub token is used once to read your username and discarded.
 - **Nothing sensitive is logged or echoed.** Callback query strings are not logged, upstream error bodies are not shown, and every value rendered into HTML is escaped. Pages are served with a no-script Content Security Policy and cannot be framed.
 - **The write rails are still advisory.** `preview` and `confirm` are arguments the model sets. Keep per-call approval turned on for the write tools in your MCP client.
 
@@ -100,6 +128,8 @@ For local sign-in, register `http://localhost:8787/callback/github` and `http://
 | `src/default-handler.ts` | Consent page, `/callback/github`, `/callback/teamsnap`. |
 | `src/mcp-handler.ts` | The MCP server: tool list, the three auth tools, and delegation to the shared handlers. |
 | `src/client.ts` | TeamSnap client and token storage on KV. |
+| `src/crypto.ts` | AES-256-GCM encryption for values stored in KV. |
+| `scripts/seed-secrets.sh` | Pushes the Worker secrets, from prompts or from 1Password. |
 | `src/github.ts` | GitHub sign-in (PKCE) and the username lookup. |
 | `src/teamsnap-link.ts` | Linking a TeamSnap account. |
 | `src/env.ts` | Settings and their validation. |

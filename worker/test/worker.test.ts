@@ -273,10 +273,16 @@ describe("sign-in", () => {
     expect(teams.isError).toBe(false);
     expect(teams.text).toContain("Hawks");
 
-    // The TeamSnap client secret is never written to KV.
+    // Nothing readable is at rest: no client secret, and the TeamSnap tokens
+    // and account details are ciphertext.
     const stored = await env.TEAMSNAP_KV.list();
+    expect(stored.keys.map((k) => k.name)).toEqual(["creds:4242"]);
     for (const key of stored.keys) {
-      expect(await env.TEAMSNAP_KV.get(key.name)).not.toContain("ts-client-secret");
+      const raw = (await env.TEAMSNAP_KV.get(key.name))!;
+      for (const secret of ["ts-client-secret", "ts_access", "ts_refresh", "coach@example.com"]) {
+        expect(raw).not.toContain(secret);
+      }
+      expect(Object.keys(JSON.parse(raw)).sort()).toEqual(["ct", "iv", "v"]);
     }
 
     // Logout deletes the stored TeamSnap tokens.
@@ -391,6 +397,13 @@ describe("configuration fails closed", () => {
     expect(() => readConfig({ ...good, PUBLIC_URL: "http://mcp.example.test" })).toThrow(ConfigError);
     expect(() => readConfig({ ...good, PUBLIC_URL: "https://mcp.example.test/path" })).toThrow(ConfigError);
     expect(() => readConfig({ ...good, GITHUB_CLIENT_SECRET: "" })).toThrow(ConfigError);
+  });
+
+  it("refuses an encryption key that is missing, not base64, or not 32 bytes", () => {
+    expect(() => readConfig({ ...good, TOKEN_ENCRYPTION_KEY: "" })).toThrow(ConfigError);
+    expect(() => readConfig({ ...good, TOKEN_ENCRYPTION_KEY: "not base64!!" })).toThrow(ConfigError);
+    expect(() => readConfig({ ...good, TOKEN_ENCRYPTION_KEY: btoa("too short") })).toThrow(ConfigError);
+    expect(() => readConfig({ ...good, TOKEN_ENCRYPTION_KEY: btoa("x".repeat(33)) })).toThrow(ConfigError);
   });
 
   it("names missing settings without echoing values", () => {

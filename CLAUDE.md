@@ -45,6 +45,7 @@ Worker package (separate, in `worker/`; run `npm install` at the root AND in `wo
 
 - **Three runtimes for the same tools:** local = stdio server (`index.ts`); AWS = stdio `wrapper.ts` → API Gateway → Lambda (JSON-RPC); Cloudflare = Worker (Streamable HTTP). Keep all three in mind when changing tool behavior.
 - **Shared handlers must stay runtime-neutral:** nothing under `src/tools/handlers/` (except `auth.ts`), `src/api/core.ts`, `registry.ts`, or `endpoints.ts` may import `node:*` modules or `src/api/client.ts`, or the Worker bundle breaks. Import the client from `api/registry.js`.
+- **Worker token storage is encrypted:** `worker/src/client.ts` must go through `worker/src/crypto.ts` (AES-256-GCM under the `TOKEN_ENCRYPTION_KEY` secret, KV key as AAD). Never write tokens to KV in plaintext, and never fall back to reading plaintext records.
 - **The Worker is single-user by design:** handlers use a module-level client, so `worker/src/env.ts` enforces exactly one allowed login. Don't loosen that without removing the global.
 - **Write-tool safety rails:** every write tool is `preview: true` by default (returns payload, no API call). `teamsnap_send_announcement` always needs `confirm: true`; `teamsnap_update_event` needs `confirm: true` only when `patch.is_canceled` is true. POST tools accept optional 60s in-memory `idempotency_key`. See `src/utils/writeSafety.ts`.
 - **OAuth scope:** `read write` requested. Tokens issued before write support have `read` only → first write returns `reauthentication_required`; re-run `teamsnap_auth`.

@@ -14,6 +14,8 @@ export default defineConfig({
           GITHUB_CLIENT_SECRET: "gh-client-secret",
           TEAMSNAP_CLIENT_ID: "ts-client-id",
           TEAMSNAP_CLIENT_SECRET: "ts-client-secret",
+          // 32 bytes of 0x01, base64. Test-only.
+          TOKEN_ENCRYPTION_KEY: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
         },
       },
     }),

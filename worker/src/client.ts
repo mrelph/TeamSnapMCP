@@ -2,9 +2,13 @@ import { TeamSnapCore, type CoreCredentials } from "../../src/api/core.js";
 import { ENDPOINTS, TOKEN_URL } from "../../src/api/endpoints.js";
 import type { TeamSnapClientLike } from "../../src/api/registry.js";
 import type { ParsedItem } from "../../src/api/types.js";
+import { decryptJson, encryptJson } from "./crypto.js";
 import type { Env } from "./env.js";
 
-/** TeamSnap tokens as stored in KV. The OAuth client secret is NOT stored here; it stays a Worker secret. */
+/**
+ * TeamSnap tokens, stored in KV encrypted with TOKEN_ENCRYPTION_KEY (see crypto.ts).
+ * The OAuth client secret is NOT stored here; it stays a Worker secret.
+ */
 export interface StoredTeamSnapTokens {
   accessToken: string;
   refreshToken?: string;
@@ -16,8 +20,21 @@ export interface StoredTeamSnapTokens {
 
 const credsKey = (githubId: string) => `creds:${githubId}`;
 
+/**
+ * Read and decrypt the stored tokens. A record that does not decrypt (the
+ * encryption key changed, or the value was altered) reads as "not connected",
+ * and the user re-links with teamsnap_auth.
+ */
 export async function loadTokens(env: Env, githubId: string): Promise<StoredTeamSnapTokens | null> {
-  return env.TEAMSNAP_KV.get<StoredTeamSnapTokens>(credsKey(githubId), "json");
+  const key = credsKey(githubId);
+  const stored = await env.TEAMSNAP_KV.get(key);
+  if (!stored) return null;
+  const tokens = await decryptJson<StoredTeamSnapTokens>(env.TOKEN_ENCRYPTION_KEY, key, stored);
+  if (!tokens) {
+    console.warn("Stored TeamSnap tokens could not be decrypted; treating as not connected.");
+    return null;
+  }
+  return tokens;
 }
 
 export async function saveTokens(
@@ -25,7 +42,8 @@ export async function saveTokens(
   githubId: string,
   tokens: Omit<StoredTeamSnapTokens, "updatedAt">
 ): Promise<void> {
-  await env.TEAMSNAP_KV.put(credsKey(githubId), JSON.stringify({ ...tokens, updatedAt: Date.now() }));
+  const key = credsKey(githubId);
+  await env.TEAMSNAP_KV.put(key, await encryptJson(env.TOKEN_ENCRYPTION_KEY, key, { ...tokens, updatedAt: Date.now() }));
 }
 
 export async function clearTokens(env: Env, githubId: string): Promise<void> {

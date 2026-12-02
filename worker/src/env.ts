@@ -1,4 +1,5 @@
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
+import { decodeKeyMaterial } from "./crypto.js";
 
 export interface Env {
   OAUTH_KV: KVNamespace;
@@ -14,6 +15,8 @@ export interface Env {
   GITHUB_CLIENT_SECRET: string;
   TEAMSNAP_CLIENT_ID: string;
   TEAMSNAP_CLIENT_SECRET: string;
+  /** Base64-encoded 32-byte key that encrypts TeamSnap tokens at rest in KV. */
+  TOKEN_ENCRYPTION_KEY: string;
 }
 
 /** What completeAuthorization() stores and the /mcp handler receives as ctx.props. */
@@ -39,6 +42,7 @@ const REQUIRED: Array<keyof Env> = [
   "GITHUB_CLIENT_SECRET",
   "TEAMSNAP_CLIENT_ID",
   "TEAMSNAP_CLIENT_SECRET",
+  "TOKEN_ENCRYPTION_KEY",
 ];
 
 /**
@@ -72,6 +76,10 @@ export function readConfig(env: Env): Config {
   const allowedLogin = env.ALLOWED_GITHUB_LOGIN.trim().toLowerCase();
   if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(allowedLogin)) {
     throw new ConfigError("ALLOWED_GITHUB_LOGIN must be a single GitHub username");
+  }
+
+  if (!decodeKeyMaterial(env.TOKEN_ENCRYPTION_KEY)) {
+    throw new ConfigError("TOKEN_ENCRYPTION_KEY must be a base64-encoded 32-byte key (generate one with: openssl rand -base64 32)");
   }
 
   return { origin: url.origin, resource: `${url.origin}/mcp`, allowedLogin };
