@@ -1,0 +1,106 @@
+# TeamSnap MCP on Cloudflare Workers
+
+The same 29 tools as the local server, served as a remote MCP server (Streamable HTTP) that you can add to Claude as a custom connector and use from the web, desktop and mobile apps.
+
+Unlike the AWS deployment, there is no shared secret to copy around. MCP clients sign in with OAuth, the sign-in is completed with GitHub, and only one GitHub account (yours) is let through.
+
+```
+MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it ALLOWED_GITHUB_LOGIN?
+                            │
+                            └─ /mcp (bearer token issued by this Worker) ──▶ TeamSnap API
+```
+
+> **Status:** covered by tests that run in the Workers runtime with GitHub and TeamSnap mocked. It has not yet been run against a deployed Worker or the live TeamSnap API. Expect to find rough edges on first deploy.
+
+## What you need
+
+- A Cloudflare account, and Node.js 20 or newer
+- A GitHub OAuth App (to prove it's you)
+- A TeamSnap OAuth application (to reach your teams)
+
+## Set up
+
+1. **Install.** The Worker bundles the shared handlers from the repository root, so install both:
+
+   ```sh
+   npm install            # repository root
+   cd worker && npm install
+   ```
+
+2. **Choose the URL.** By default the Worker is served at `https://teamsnap-mcp.<your-subdomain>.workers.dev`; your subdomain is shown under *Workers & Pages* in the Cloudflare dashboard. This is `PUBLIC_URL` below. Access tokens are bound to `<PUBLIC_URL>/mcp`, so changing it later signs every client out.
+
+3. **Create a GitHub OAuth App** (GitHub → Settings → Developer settings → OAuth Apps). Set the *Authorization callback URL* to `<PUBLIC_URL>/callback/github`. Note the client ID and generate a client secret. The app requests no scopes; it only learns your username.
+
+4. **Create a TeamSnap application** at the TeamSnap developer portal with the redirect URI `<PUBLIC_URL>/callback/teamsnap`. Note the client ID and secret.
+
+5. **Edit `wrangler.jsonc`:** set `PUBLIC_URL` (no trailing slash) and `ALLOWED_GITHUB_LOGIN` (your GitHub username, exactly one).
+
+6. **Deploy, then add the secrets:**
+
+   ```sh
+   npx wrangler deploy
+   npx wrangler secret put GITHUB_CLIENT_ID
+   npx wrangler secret put GITHUB_CLIENT_SECRET
+   npx wrangler secret put TEAMSNAP_CLIENT_ID
+   npx wrangler secret put TEAMSNAP_CLIENT_SECRET
+   ```
+
+   The first deploy creates the two KV namespaces (Wrangler 4.45 or newer provisions bindings that have no `id`). Until every setting is present the Worker answers every request with `Server is not configured: Missing configuration: …`; it never runs with an empty allowlist.
+
+7. **Connect a client.** Add `<PUBLIC_URL>/mcp` as a custom connector in Claude (or `claude mcp add --transport http teamsnap <PUBLIC_URL>/mcp`). You'll see this Worker's consent page, then GitHub.
+
+8. **Connect TeamSnap.** Ask Claude to "connect to TeamSnap". The `teamsnap_auth` tool returns a link; open it, approve, and you're done. `teamsnap_auth_status` confirms it.
+
+## Configuration
+
+| Name | Kind | Purpose |
+|------|------|---------|
+| `PUBLIC_URL` | var | The Worker's origin, `https://…`, no path. |
+| `ALLOWED_GITHUB_LOGIN` | var | The one GitHub username allowed to sign in. |
+| `TEAMSNAP_TIMEZONE` | var, optional | Viewer timezone for event times (IANA name). |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | secret | The GitHub OAuth App. |
+| `TEAMSNAP_CLIENT_ID`, `TEAMSNAP_CLIENT_SECRET` | secret | The TeamSnap application. |
+| `OAUTH_KV` | KV | OAuth clients, grants and tokens. Managed by `@cloudflare/workers-oauth-provider`; tokens are stored as hashes. |
+| `TEAMSNAP_KV` | KV | Your TeamSnap access and refresh tokens (`creds:<github id>`) and ten-minute pending sign-ins (`pending:<state>`). |
+
+## Security model
+
+- **`/mcp` is unreachable without a token this Worker issued.** `OAuthProvider` answers everything else on that route with `401` and a pointer to the OAuth metadata. No other route reaches a tool.
+- **Only one GitHub account gets a token.** The check runs at sign-in and again on every `/mcp` request, so changing `ALLOWED_GITHUB_LOGIN` cuts off tokens issued earlier. The match is on username; if you ever rename or delete that GitHub account, change the setting first, because GitHub can release old usernames to other people.
+- **Consent comes before GitHub.** Any MCP client can register itself, so the consent page shows where access will be sent and is bound to your browser by cookie; an approval posted from elsewhere is refused, as is a GitHub callback arriving in a different browser. Read the page before clicking Allow: a link to `/authorize` that you did not start is someone asking for access to your team.
+- **TeamSnap linking starts from an authenticated tool call.** `/callback/teamsnap` only accepts a single-use state that `teamsnap_auth` issued in the last ten minutes. That state travels through your chat, not a browser cookie, so treat the link like a password until you've used it.
+- **What is stored where.** The TeamSnap and GitHub client secrets are Worker secrets and are never written to KV. TeamSnap access and refresh tokens are in `TEAMSNAP_KV` without application-level encryption: anyone with access to your Cloudflare account can read them. The GitHub token is used once to read your username and discarded.
+- **Nothing sensitive is logged or echoed.** Callback query strings are not logged, upstream error bodies are not shown, and every value rendered into HTML is escaped. Pages are served with a no-script Content Security Policy and cannot be framed.
+- **The write rails are still advisory.** `preview` and `confirm` are arguments the model sets. Keep per-call approval turned on for the write tools in your MCP client.
+
+## Limits
+
+- **Single user.** The shared handlers reach TeamSnap through a module-level client, which is only safe when every request belongs to the same person. The configuration enforces one login; do not relax that without removing the global first.
+- **`idempotency_key` is best-effort.** The 60-second dedup cache lives in memory in one isolate; a retry may land on another.
+- **Client registration is open.** Any MCP client can register at `/oauth/register` (that is how Claude connects). Registering grants nothing by itself, but it does write to `OAUTH_KV`; unused registrations expire after 90 days.
+- **Full `read write` TeamSnap scope**, as in the other deployments.
+- **Concurrent token refresh is not coordinated.** Two requests that both find the TeamSnap token expired will both refresh it. If TeamSnap rotates refresh tokens, one of them may fail; run the tool again, or `teamsnap_auth` if it persists.
+
+## Develop
+
+```sh
+cp .dev.vars.example .dev.vars   # fill in, never commit
+npx wrangler dev --var PUBLIC_URL:http://localhost:8787 --var ALLOWED_GITHUB_LOGIN:<you>
+npm run typecheck
+npm test                          # runs in workerd; outbound requests are mocked
+```
+
+For local sign-in, register `http://localhost:8787/callback/github` and `http://localhost:8787/callback/teamsnap` as additional callback URLs on the two OAuth apps (TeamSnap may require HTTPS; if so, test against a deployed Worker).
+
+## Layout
+
+| File | What it does |
+|------|--------------|
+| `src/index.ts` | Builds the `OAuthProvider`: `/mcp` is protected, everything else goes to the default handler. |
+| `src/default-handler.ts` | Consent page, `/callback/github`, `/callback/teamsnap`. |
+| `src/mcp-handler.ts` | The MCP server: tool list, the three auth tools, and delegation to the shared handlers. |
+| `src/client.ts` | TeamSnap client and token storage on KV. |
+| `src/github.ts` | GitHub sign-in (PKCE) and the username lookup. |
+| `src/teamsnap-link.ts` | Linking a TeamSnap account. |
+| `src/env.ts` | Settings and their validation. |
+| `src/pages.ts` | The HTML pages. |

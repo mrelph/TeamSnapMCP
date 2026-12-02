@@ -17,6 +17,11 @@ AWS package (separate, in `aws/`, run `npm install` there first):
 - `npm run build` — esbuild bundles `src/lambda.ts` → `dist/lambda.js` (CJS, node20)
 - Deploy: `node scripts/deploy.cjs` (README) — provisions DynamoDB + IAM + Lambda + API Gateway, and sets the Lambda's `MCP_AUTH_TOKEN` (from env, or generated and printed). Note: `aws/package.json`'s `deploy` script points at `scripts/deploy.js`; both files exist.
 
+Worker package (separate, in `worker/`; run `npm install` at the root AND in `worker/`):
+- `npm run typecheck` — `wrangler types && tsc --noEmit`
+- `npm test` — Vitest inside workerd via `@cloudflare/vitest-plugin`; outbound fetch is mocked
+- `npx wrangler dev` / `npx wrangler deploy`
+
 ## Architecture
 
 - `src/index.ts` — entry point. Creates MCP `Server`, connects `StdioServerTransport`. Registers `ListToolsRequestSchema` (returns `tools`) and `CallToolRequestSchema` (dispatches via `handleToolCall`). Logs to stderr only (stdout is the MCP channel).
@@ -25,6 +30,9 @@ AWS package (separate, in `aws/`, run `npm install` there first):
 - `src/api/` — `core.ts` (`TeamSnapCore.request`, Collection+JSON parsing, token refresh), `client.ts`, `endpoints.ts` (`API_BASE=https://api.teamsnap.com/v3`, `TOKEN_URL=https://auth.teamsnap.com/oauth/token`), `types.ts`.
 - `src/auth/oauth.ts` — OAuth 2.0 flow. `src/utils/storage.ts` — local token store, written `0600`; AES-256-GCM with a key derived from USER + salt (obfuscation — the file mode is the real protection).
 - `src/wrapper.ts` — thin stdio client that forwards to the AWS-hosted server via `TEAMSNAP_MCP_ENDPOINT`; has cold-start retry logic.
+- `src/api/registry.ts` — the client proxy handlers import (`teamsnapClient`) plus `_setTeamSnapClient` and the `TeamSnapClientLike` interface. No Node-only imports. `src/api/client.ts` (file-backed) registers itself on import.
+- `src/tools/handlers/data.ts` — `handleDataToolCall`: every tool except the three auth tools. `handlers/index.ts` adds local sign-in. Lambda and Worker use `data.ts` and implement auth themselves.
+- `worker/` — Cloudflare Worker: `@cloudflare/workers-oauth-provider` in front of `/mcp`, GitHub sign-in restricted to `ALLOWED_GITHUB_LOGIN`, TeamSnap tokens in KV. See `worker/README.md`.
 - `aws/src/lambda.ts` — Lambda handler (HTTP/JSON-RPC over API Gateway), `dynamodb.ts` for token storage.
 
 ## Conventions
@@ -35,7 +43,9 @@ AWS package (separate, in `aws/`, run `npm install` there first):
 
 ## Gotchas
 
-- **Two transports for the same tools:** local = stdio server (`index.ts`); AWS = stdio `wrapper.ts` → API Gateway → Lambda (JSON-RPC). Keep both in mind when changing tool behavior.
+- **Three runtimes for the same tools:** local = stdio server (`index.ts`); AWS = stdio `wrapper.ts` → API Gateway → Lambda (JSON-RPC); Cloudflare = Worker (Streamable HTTP). Keep all three in mind when changing tool behavior.
+- **Shared handlers must stay runtime-neutral:** nothing under `src/tools/handlers/` (except `auth.ts`), `src/api/core.ts`, `registry.ts`, or `endpoints.ts` may import `node:*` modules or `src/api/client.ts`, or the Worker bundle breaks. Import the client from `api/registry.js`.
+- **The Worker is single-user by design:** handlers use a module-level client, so `worker/src/env.ts` enforces exactly one allowed login. Don't loosen that without removing the global.
 - **Write-tool safety rails:** every write tool is `preview: true` by default (returns payload, no API call). `teamsnap_send_announcement` always needs `confirm: true`; `teamsnap_update_event` needs `confirm: true` only when `patch.is_canceled` is true. POST tools accept optional 60s in-memory `idempotency_key`. See `src/utils/writeSafety.ts`.
 - **OAuth scope:** `read write` requested. Tokens issued before write support have `read` only → first write returns `reauthentication_required`; re-run `teamsnap_auth`.
 - **Availability status codes:** TeamSnap `status_code` uses numeric `0` for "no" (falsy). Use `??`, never `||`, when reading it.

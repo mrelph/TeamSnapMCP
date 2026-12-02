@@ -1,0 +1,82 @@
+import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
+
+export interface Env {
+  OAUTH_KV: KVNamespace;
+  TEAMSNAP_KV: KVNamespace;
+  /** Injected by OAuthProvider for the default handler. */
+  OAUTH_PROVIDER: OAuthHelpers;
+
+  PUBLIC_URL: string;
+  ALLOWED_GITHUB_LOGIN: string;
+  TEAMSNAP_TIMEZONE?: string;
+
+  GITHUB_CLIENT_ID: string;
+  GITHUB_CLIENT_SECRET: string;
+  TEAMSNAP_CLIENT_ID: string;
+  TEAMSNAP_CLIENT_SECRET: string;
+}
+
+/** What completeAuthorization() stores and the /mcp handler receives as ctx.props. */
+export interface AuthProps {
+  githubId: string;
+  githubLogin: string;
+}
+
+export interface Config {
+  /** Origin of this Worker, e.g. https://teamsnap-mcp.example.workers.dev */
+  origin: string;
+  /** Canonical MCP resource: `${origin}/mcp`. Every access token is bound to it. */
+  resource: string;
+  allowedLogin: string;
+}
+
+export class ConfigError extends Error {}
+
+const REQUIRED: Array<keyof Env> = [
+  "PUBLIC_URL",
+  "ALLOWED_GITHUB_LOGIN",
+  "GITHUB_CLIENT_ID",
+  "GITHUB_CLIENT_SECRET",
+  "TEAMSNAP_CLIENT_ID",
+  "TEAMSNAP_CLIENT_SECRET",
+];
+
+/**
+ * Validate configuration. Fails closed: with anything missing the Worker
+ * serves an error instead of running with, say, an empty allowlist.
+ * Error messages name the missing settings, never their values.
+ */
+export function readConfig(env: Env): Config {
+  const missing = REQUIRED.filter((name) => {
+    const value = env[name];
+    return typeof value !== "string" || value.trim() === "";
+  });
+  if (missing.length > 0) {
+    throw new ConfigError(`Missing configuration: ${missing.join(", ")}`);
+  }
+
+  let url: URL;
+  try {
+    url = new URL(env.PUBLIC_URL);
+  } catch {
+    throw new ConfigError("PUBLIC_URL is not a valid URL");
+  }
+  const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+    throw new ConfigError("PUBLIC_URL must be https:// (http:// is accepted only for localhost)");
+  }
+  if (url.pathname !== "/" || url.search !== "" || url.hash !== "" || url.username !== "") {
+    throw new ConfigError("PUBLIC_URL must be a bare origin, e.g. https://teamsnap-mcp.example.workers.dev");
+  }
+
+  const allowedLogin = env.ALLOWED_GITHUB_LOGIN.trim().toLowerCase();
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(allowedLogin)) {
+    throw new ConfigError("ALLOWED_GITHUB_LOGIN must be a single GitHub username");
+  }
+
+  return { origin: url.origin, resource: `${url.origin}/mcp`, allowedLogin };
+}
+
+export function isAllowedLogin(config: Config, login: unknown): boolean {
+  return typeof login === "string" && login.toLowerCase() === config.allowedLogin;
+}

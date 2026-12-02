@@ -9,7 +9,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that co
 - **Safety rails on every write** — `preview: true` by default returns the payload without calling TeamSnap; destructive writes additionally require `confirm: true`; POST tools support an optional `idempotency_key`. See [Write Tools & Safety](#write-tools--safety).
 - **Localized event times** — events always returned in their own timezone; optional viewer-timezone field for travel
 - **Access-controlled** — OAuth 2.0 to TeamSnap; local tokens in an owner-only (`0600`) file; the AWS endpoint requires a bearer token on every request. See [Security](#security).
-- **Flexible Deployment** — Run locally or on AWS Lambda
+- **Flexible Deployment** — Run locally, on AWS Lambda, or on Cloudflare Workers
 
 ## Prerequisites
 
@@ -129,6 +129,10 @@ Earlier versions left `/mcp` open. Moving to this version changes several things
 - **If you deployed with the old `aws/deploy.sh`** (now removed): it stored credentials under a different key, so run `teamsnap_auth` once to link TeamSnap again. It also attached `AmazonDynamoDBFullAccess` to the Lambda role. The current script reuses an existing role without changing its policies, so detach that managed policy yourself and keep only the table-scoped inline policy.
 - **`/auth` no longer exists.** Sign-in starts from the `teamsnap_auth` tool, which is behind the bearer token.
 
+#### Option D: Cloudflare Workers (remote, OAuth sign-in)
+
+A remote MCP server you can add to Claude as a custom connector, usable from web and mobile as well as desktop. Clients sign in with OAuth and only one GitHub account is let through, so there is no shared token to manage. See [`worker/README.md`](worker/README.md) for setup.
+
 ### 3. Authenticate
 
 Tell Claude: **"Connect to TeamSnap"**
@@ -227,6 +231,13 @@ Local Deployment:
                               TeamSnap API
                                    |
                          localhost:8374 (OAuth callback)
+
+
+Cloudflare Workers Deployment:
+
+  MCP client --OAuth + HTTPS--> Worker (/mcp) --> TeamSnap API
+                                  |
+                                 KV (OAuth grants, TeamSnap tokens)
 
 
 AWS Deployment:
