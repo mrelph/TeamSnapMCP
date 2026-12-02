@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -54,19 +55,18 @@ function main() {
     config.mcpServers = {};
   }
 
-  // Find the path to our server
-  // When installed globally, use the package name
-  // When running locally, use the full path
-  const serverCommand = "npx";
-  const serverArgs = ["@teamsnap/mcp-server"];
+  // Point Claude at this checkout's built server by absolute path. This used to
+  // write `npx @teamsnap/mcp-server`, but that package is not published: npx
+  // would fetch whatever someone else later registers under that name.
+  const serverCommand = process.execPath;
+  const serverArgs = [join(__dirname, "..", "index.js")];
 
   // Check if already configured
   if (config.mcpServers["teamsnap"]) {
     console.log("\n⚠️  TeamSnap MCP is already configured.");
     console.log("   Current config:", JSON.stringify(config.mcpServers["teamsnap"], null, 2));
 
-    const readline = require("readline");
-    const rl = readline.createInterface({
+    const rl = createInterface({
       input: process.stdin,
       output: process.stdout,
     });

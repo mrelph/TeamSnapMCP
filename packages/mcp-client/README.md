@@ -2,7 +2,15 @@
 
 Local stdio bridge for the [TeamSnap MCP Server](https://github.com/mrelph/TeamSnapMCP) running on AWS Lambda. Lets Claude Desktop (or any MCP-compatible client) talk to the remote server with zero local setup beyond Node.js.
 
+> **Not published to npm.** Do not run `npx teamsnap-mcp`: no such package is published from this repository, so npx would execute whatever a third party registers under that name. Build and run this bridge from your own checkout.
+
 ## Quick Start
+
+```bash
+cd packages/mcp-client
+npm install
+npm run build
+```
 
 Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json`):
 
@@ -10,10 +18,11 @@ Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_
 {
   "mcpServers": {
     "teamsnap": {
-      "command": "npx",
-      "args": ["-y", "teamsnap-mcp"],
+      "command": "node",
+      "args": ["/path/to/TeamSnapMCP/packages/mcp-client/dist/index.js"],
       "env": {
-        "TEAMSNAP_MCP_ENDPOINT": "https://your-api-id.execute-api.us-east-1.amazonaws.com/mcp"
+        "TEAMSNAP_MCP_ENDPOINT": "https://your-api-id.execute-api.us-east-1.amazonaws.com/mcp",
+        "TEAMSNAP_MCP_TOKEN": "the-MCP_AUTH_TOKEN-value"
       }
     }
   }
@@ -26,11 +35,12 @@ Restart Claude Desktop. The bridge connects automatically.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `TEAMSNAP_MCP_ENDPOINT` | Yes | Full URL of the AWS API Gateway MCP endpoint |
+| `TEAMSNAP_MCP_ENDPOINT` | Yes | Full `https://` URL of the AWS API Gateway MCP endpoint |
+| `TEAMSNAP_MCP_TOKEN` | Yes | Bearer token for the endpoint; must equal the Lambda's `MCP_AUTH_TOKEN` |
 
 ## How It Works
 
-`teamsnap-mcp` runs as a local stdio MCP server. It receives JSON-RPC requests from Claude Desktop over stdin, forwards them to your AWS Lambda endpoint via HTTPS, and pipes responses back over stdout. Includes automatic retry logic (3 attempts with exponential backoff) to handle Lambda cold starts and transient failures.
+`teamsnap-mcp` runs as a local stdio MCP server. It receives JSON-RPC requests from Claude Desktop over stdin, forwards them to your AWS Lambda endpoint via HTTPS, and pipes responses back over stdout. Every request carries `Authorization: Bearer $TEAMSNAP_MCP_TOKEN`. `tools/list` is retried (3 attempts with backoff) to ride out Lambda cold starts; `tools/call` is never retried, because a retried write could send an announcement twice.
 
 ### Authentication in AWS Mode
 

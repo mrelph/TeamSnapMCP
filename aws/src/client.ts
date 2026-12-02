@@ -29,6 +29,13 @@ export class TeamSnapClient {
     };
   }
 
+  /**
+   * The shared handlers call this when a tool runs unauthenticated (the local
+   * client re-reads its credentials file). Here credentials are loaded per
+   * invocation, so there is nothing to do; without the method the call threw.
+   */
+  reloadCredentials(): void {}
+
   isAuthenticated(): boolean {
     return this.credentials !== null && !!this.credentials.accessToken;
   }

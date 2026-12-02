@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { TEAMSNAP_AUTH_URL, TEAMSNAP_TOKEN_URL, TEAMSNAP_SCOPES, OAUTH_CALLBACK_PORT, OAUTH_REDIRECT_URI } from "../utils/config.js";
 import { saveCredentials, type StoredCredentials } from "../utils/storage.js";
 import { teamsnapClient } from "../api/client.js";
+import { escapeHtml } from "../utils/html.js";
 
 interface OAuthConfig {
   clientId: string;
@@ -75,12 +76,12 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
         const error = url.searchParams.get("error");
 
         if (error) {
-          res.writeHead(400);
+          res.writeHead(400, { "Content-Type": "text/html" });
           res.end(`
             <html>
               <body style="font-family: system-ui; text-align: center; padding: 50px;">
                 <h1>Authentication Failed</h1>
-                <p>Error: ${error}</p>
+                <p>Error: ${escapeHtml(error)}</p>
                 <p>You can close this window.</p>
               </body>
             </html>
@@ -147,12 +148,12 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
           server.close();
           resolve(credentials);
         } catch (err) {
-          res.writeHead(500);
+          res.writeHead(500, { "Content-Type": "text/html" });
           res.end(`
             <html>
               <body style="font-family: system-ui; text-align: center; padding: 50px;">
                 <h1 style="color: #ef4444;">Authentication Failed</h1>
-                <p>${err instanceof Error ? err.message : "Unknown error"}</p>
+                <p>${escapeHtml(err instanceof Error ? err.message : "Unknown error")}</p>
                 <p>Please try again.</p>
               </body>
             </html>
@@ -162,15 +163,22 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
         }
       });
 
-      server.listen(OAUTH_CALLBACK_PORT, () => {
-        // Server is ready
+      server.on("error", (err) => {
+        reject(new Error(`OAuth callback server failed: ${err.message}`));
       });
 
+      // Loopback only: the callback carries the authorization code, so it must
+      // not be reachable from other machines on the network. A tunnel
+      // (cloudflared etc.) connects to localhost and still works.
+      server.listen(OAUTH_CALLBACK_PORT, "127.0.0.1");
+
       // Timeout after 5 minutes
-      setTimeout(() => {
+      const timeout = setTimeout(() => {
         server.close();
         reject(new Error("OAuth flow timed out after 5 minutes"));
       }, 5 * 60 * 1000);
+      timeout.unref();
+      server.on("close", () => clearTimeout(timeout));
     });
   };
 

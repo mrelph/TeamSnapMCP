@@ -13,6 +13,8 @@ import {
   deletePendingAuth,
 } from "./dynamodb.js";
 import { _setTeamSnapClient } from "../../src/api/client.js";
+import { escapeHtml } from "../../src/utils/html.js";
+import { isAuthorizedBearer } from "../../src/utils/bearer.js";
 
 const awsClient = new AwsTeamSnapClient();
 let awsClientReady: Promise<void> | null = null;
@@ -48,7 +50,13 @@ async function handleTool(name: string, args: Record<string, unknown>, baseUrl: 
     const state = randomBytes(16).toString("hex");
     await savePendingAuth(state, clientId, clientSecret);
     const redirectUri = `${baseUrl}/callback`;
-    const authUrl = `${TEAMSNAP_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${TEAMSNAP_SCOPES}&state=${state}`;
+    const authUrl = `${TEAMSNAP_AUTH_URL}?${new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: TEAMSNAP_SCOPES,
+      state,
+    }).toString()}`;
     return {
       content: [{
         type: "text",
@@ -103,52 +111,42 @@ async function handleTool(name: string, args: Record<string, unknown>, baseUrl: 
   return handleToolCall(name, args);
 }
 
-// OAuth callback handler
-async function handleCallback(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> {
-  // Debug logging
-  console.log("Callback received:", JSON.stringify({
-    path: event.rawPath,
-    query: event.queryStringParameters,
-    rawQuery: event.rawQueryString,
-    headers: event.headers,
-  }));
+function htmlPage(statusCode: number, title: string, message: string): APIGatewayProxyResultV2 {
+  return {
+    statusCode,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    body: `<html><body style="font-family: system-ui; text-align: center; padding: 50px;"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></body></html>`,
+  };
+}
 
+// OAuth callback handler.
+// Nothing from the request is logged (the query string carries the
+// authorization code) and nothing from it is echoed back unescaped.
+async function handleCallback(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> {
   const params = event.queryStringParameters || {};
   const { code, state, error: oauthError } = params;
 
   if (oauthError) {
-    return { statusCode: 400, body: `<html><body><h1>Authentication Failed</h1><p>${oauthError}</p></body></html>`, headers: { "Content-Type": "text/html" } };
+    return htmlPage(400, "Authentication Failed", oauthError);
   }
 
-  if (!code) {
-    return {
-      statusCode: 400,
-      headers: { "Content-Type": "text/html" },
-      body: `<html><body>
-        <h1>Missing Parameters</h1>
-        <p>Expected 'code' query parameter.</p>
-        <p><strong>Received query string:</strong> ${event.rawQueryString || "(empty)"}</p>
-        <p>Make sure your TeamSnap redirect URI matches your API Gateway callback URL.</p>
-      </body></html>`
-    };
+  if (!code || !state) {
+    return htmlPage(
+      400,
+      "Missing Parameters",
+      "Expected 'code' and 'state' query parameters. Start again with the teamsnap_auth tool, and make sure your TeamSnap redirect URI matches this server's /callback URL."
+    );
   }
 
-  // Try to get pending auth from state, or fall back to environment credentials
-  let clientId = process.env.TEAMSNAP_CLIENT_ID;
-  let clientSecret = process.env.TEAMSNAP_CLIENT_SECRET;
-
-  if (state) {
-    const pending = await getPendingAuth(state);
-    if (pending) {
-      clientId = pending.clientId;
-      clientSecret = pending.clientSecret;
-      await deletePendingAuth(state);
-    }
+  // The state must match a login that teamsnap_auth started (an authenticated
+  // MCP call) within the last 10 minutes. Without this, anyone could finish an
+  // OAuth flow against this endpoint and bind their own TeamSnap account to it.
+  const pending = await getPendingAuth(state);
+  if (!pending) {
+    return htmlPage(400, "Authentication Failed", "This sign-in link is unknown or has expired. Run teamsnap_auth again.");
   }
-
-  if (!clientId || !clientSecret) {
-    return { statusCode: 400, body: "Missing OAuth credentials. Please try authenticating again." };
-  }
+  await deletePendingAuth(state);
+  const { clientId, clientSecret } = pending;
 
   const baseUrl = getBaseUrl(event);
   const redirectUri = `${baseUrl}/callback`;
@@ -167,8 +165,8 @@ async function handleCallback(event: APIGatewayProxyEventV2): Promise<APIGateway
     });
 
     if (!tokenResponse.ok) {
-      const text = await tokenResponse.text();
-      return { statusCode: 400, body: `Token exchange failed: ${text}` };
+      console.error("TeamSnap token exchange failed with status", tokenResponse.status);
+      return htmlPage(400, "Authentication Failed", "TeamSnap rejected the token exchange. Run teamsnap_auth again.");
     }
 
     const tokens = await tokenResponse.json() as { access_token: string; refresh_token?: string; expires_in?: number };
@@ -212,7 +210,8 @@ async function handleCallback(event: APIGatewayProxyEventV2): Promise<APIGateway
       `,
     };
   } catch (err) {
-    return { statusCode: 500, body: `Error: ${err instanceof Error ? err.message : "Unknown error"}` };
+    console.error("OAuth callback failed:", err instanceof Error ? err.message : "unknown error");
+    return htmlPage(500, "Authentication Failed", "Something went wrong completing sign-in. Run teamsnap_auth again.");
   }
 }
 
@@ -220,6 +219,21 @@ async function handleCallback(event: APIGatewayProxyEventV2): Promise<APIGateway
 async function handleMCP(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> {
   const httpMethod = event.requestContext.http.method;
 
+  // Every MCP request must carry the shared bearer token. Fails closed: with
+  // no MCP_AUTH_TOKEN configured, the endpoint refuses everything.
+  const expected = process.env.MCP_AUTH_TOKEN;
+  if (!expected) {
+    return { statusCode: 503, body: "MCP_AUTH_TOKEN is not configured; refusing all requests." };
+  }
+  const authHeader = event.headers?.authorization ?? event.headers?.Authorization;
+  if (!isAuthorizedBearer(authHeader, expected)) {
+    return { statusCode: 401, headers: { "WWW-Authenticate": "Bearer" }, body: "Unauthorized" };
+  }
+
+  // Reload on every request so a login or logout from another invocation is
+  // seen (the cached promise used to pin stale credentials for the life of the
+  // Lambda container).
+  awsClientReady = null;
   await ensureAwsClient();
 
   // DELETE = session cleanup
@@ -232,7 +246,16 @@ async function handleMCP(event: APIGatewayProxyEventV2): Promise<APIGatewayProxy
     return { statusCode: 405, body: "SSE not supported" };
   }
 
-  const body = JSON.parse(event.body || "{}");
+  let body: { method?: string; params?: { name?: string; arguments?: Record<string, unknown> }; id?: unknown };
+  try {
+    body = JSON.parse(event.body || "{}");
+  } catch {
+    return {
+      statusCode: 400,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }),
+    };
+  }
   const { method, params, id } = body;
   const baseUrl = getBaseUrl(event);
 
@@ -261,6 +284,13 @@ async function handleMCP(event: APIGatewayProxyEventV2): Promise<APIGatewayProxy
       break;
 
     case "tools/call":
+      if (!params || typeof params.name !== "string") {
+        return {
+          statusCode: 200,
+          headers: mcpHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params: tool name is required" } }),
+        };
+      }
       result = await handleTool(params.name, params.arguments || {}, baseUrl);
       break;
 

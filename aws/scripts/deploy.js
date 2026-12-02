@@ -4,9 +4,10 @@ import { execSync } from "child_process";
 import archiver from "archiver";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+import { randomBytes } from "crypto";
 
 const require = createRequire(import.meta.url);
-const { DynamoDBClient, CreateTableCommand, DescribeTableCommand, ResourceNotFoundException } = require("@aws-sdk/client-dynamodb");
+const { DynamoDBClient, CreateTableCommand, DescribeTableCommand, UpdateTimeToLiveCommand, DescribeTimeToLiveCommand, ResourceNotFoundException } = require("@aws-sdk/client-dynamodb");
 const { IAMClient, CreateRoleCommand, PutRolePolicyCommand, GetRoleCommand } = require("@aws-sdk/client-iam");
 const { LambdaClient, CreateFunctionCommand, UpdateFunctionCodeCommand, UpdateFunctionConfigurationCommand, GetFunctionCommand, AddPermissionCommand, ResourceNotFoundException: LambdaResourceNotFoundException } = require("@aws-sdk/client-lambda");
 const { ApiGatewayV2Client, CreateApiCommand, CreateStageCommand, CreateIntegrationCommand, CreateRouteCommand, GetApisCommand, GetIntegrationsCommand, GetRoutesCommand } = require("@aws-sdk/client-apigatewayv2");
@@ -20,10 +21,36 @@ const FUNCTION_NAME = "teamsnap-mcp";
 const ROLE_NAME = "teamsnap-mcp-lambda-role";
 const API_NAME = "teamsnap-mcp-api";
 
+// Shared secret the Lambda requires as `Authorization: Bearer <token>` on every
+// /mcp request. Reuse the same value across deploys by exporting
+// MCP_AUTH_TOKEN; otherwise a new one is generated and printed once at the end.
+const MCP_AUTH_TOKEN_PROVIDED = Boolean(process.env.MCP_AUTH_TOKEN);
+const MCP_AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || randomBytes(32).toString("hex");
+if (MCP_AUTH_TOKEN.length < 32) {
+  console.error("MCP_AUTH_TOKEN must be at least 32 characters.");
+  process.exit(1);
+}
+
 const dynamodb = new DynamoDBClient({ region: REGION });
 const iam = new IAMClient({ region: REGION });
 const lambda = new LambdaClient({ region: REGION });
 const apigateway = new ApiGatewayV2Client({ region: REGION });
+
+async function ensureTableTTL() {
+  // Pending-auth rows carry a `ttl` attribute; without TTL enabled on the
+  // table they (and the client secret stored in them) are never cleaned up.
+  const { TimeToLiveDescription } = await dynamodb.send(new DescribeTimeToLiveCommand({ TableName: TABLE_NAME }));
+  const status = TimeToLiveDescription?.TimeToLiveStatus;
+  if (status === "ENABLED" || status === "ENABLING") {
+    console.log("  TTL already enabled");
+    return;
+  }
+  await dynamodb.send(new UpdateTimeToLiveCommand({
+    TableName: TABLE_NAME,
+    TimeToLiveSpecification: { Enabled: true, AttributeName: "ttl" },
+  }));
+  console.log("  TTL enabled on attribute 'ttl'");
+}
 
 async function createDynamoDBTable() {
   console.log("Creating DynamoDB table...");
@@ -31,6 +58,7 @@ async function createDynamoDBTable() {
   try {
     await dynamodb.send(new DescribeTableCommand({ TableName: TABLE_NAME }));
     console.log("  Table already exists");
+    await ensureTableTTL();
     return;
   } catch (err) {
     if (!(err instanceof ResourceNotFoundException)) throw err;
@@ -41,7 +69,6 @@ async function createDynamoDBTable() {
     KeySchema: [{ AttributeName: "userId", KeyType: "HASH" }],
     AttributeDefinitions: [{ AttributeName: "userId", AttributeType: "S" }],
     BillingMode: "PAY_PER_REQUEST",
-    TimeToLiveSpecification: { Enabled: true, AttributeName: "ttl" },
   }));
 
   console.log("  Table created");
@@ -54,6 +81,7 @@ async function createDynamoDBTable() {
     if (!active) await new Promise(r => setTimeout(r, 2000));
   }
   console.log("  Table is active");
+  await ensureTableTTL();
 }
 
 async function createIAMRole() {
@@ -149,6 +177,7 @@ async function deployLambda(roleArn) {
         DYNAMODB_TABLE: TABLE_NAME,
         TEAMSNAP_CLIENT_ID: process.env.TEAMSNAP_CLIENT_ID || "",
         TEAMSNAP_CLIENT_SECRET: process.env.TEAMSNAP_CLIENT_SECRET || "",
+        MCP_AUTH_TOKEN: MCP_AUTH_TOKEN,
       }
     }
   };
@@ -289,6 +318,13 @@ async function main() {
   console.log(`\n📋 Next steps:`);
   console.log(`   1. Update TeamSnap app redirect URI to: ${endpoint}/callback`);
   console.log(`   2. Configure Claude Desktop with the MCP endpoint`);
+  console.log(`   3. Set TEAMSNAP_MCP_TOKEN in the wrapper's env to the MCP auth token`);
+  if (MCP_AUTH_TOKEN_PROVIDED) {
+    console.log(`\n🔑 MCP auth token: using the MCP_AUTH_TOKEN you provided.`);
+  } else {
+    console.log(`\n🔑 MCP auth token (generated, shown once; export MCP_AUTH_TOKEN to keep it across deploys):`);
+    console.log(`   ${MCP_AUTH_TOKEN}`);
+  }
 }
 
 main().catch(console.error);

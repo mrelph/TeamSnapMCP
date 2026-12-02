@@ -8,8 +8,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that co
 - **8 write tools** — set RSVPs, create/update/cancel events, create and assign tracked items (snacks, volunteers, carpools), send team messages, and send broadcast email/push announcements
 - **Safety rails on every write** — `preview: true` by default returns the payload without calling TeamSnap; destructive writes additionally require `confirm: true`; POST tools support an optional `idempotency_key`. See [Write Tools & Safety](#write-tools--safety).
 - **Localized event times** — events always returned in their own timezone; optional viewer-timezone field for travel
-- **Secure** — OAuth 2.0 with AES-256-GCM encrypted local storage or DynamoDB
-- **Flexible Deployment** — Run locally, via npx, or on AWS Lambda
+- **Access-controlled** — OAuth 2.0 to TeamSnap; local tokens in an owner-only (`0600`) file; the AWS endpoint requires a bearer token on every request. See [Security](#security).
+- **Flexible Deployment** — Run locally or on AWS Lambda
 
 ## Prerequisites
 
@@ -59,23 +59,9 @@ Add to Claude Desktop config (`~/Library/Application Support/Claude/claude_deskt
 
 > **Tip:** Use `cloudflared tunnel --url http://localhost:8374` to create an HTTPS callback URL.
 
-#### Option B: npx (Connects to AWS Deployment)
+#### Option B: npx — not available
 
-Easiest option if the AWS backend is already deployed. No local clone needed.
-
-```json
-{
-  "mcpServers": {
-    "teamsnap": {
-      "command": "npx",
-      "args": ["-y", "teamsnap-mcp"],
-      "env": {
-        "TEAMSNAP_MCP_ENDPOINT": "https://your-api-id.execute-api.us-east-1.amazonaws.com/mcp"
-      }
-    }
-  }
-}
-```
+Earlier versions of this README suggested `npx -y teamsnap-mcp`. **Do not run that.** No package by that name (or `@teamsnap/mcp-server`) is published from this repository, so `npx` would download and execute whatever a third party registers under the name. Use Option A, or Option C with the wrapper run from your own checkout.
 
 #### Option C: AWS Serverless
 
@@ -94,7 +80,10 @@ export AWS_SECRET_ACCESS_KEY=your-aws-secret
 export AWS_REGION=us-east-1
 export TEAMSNAP_CLIENT_ID=your-client-id
 export TEAMSNAP_CLIENT_SECRET=your-client-secret
+export MCP_AUTH_TOKEN=$(openssl rand -hex 32)   # optional; generated and printed if unset
 ```
+
+`MCP_AUTH_TOKEN` is the shared secret the Lambda requires on every `/mcp` request. Keep it: the wrapper needs the same value, and re-exporting it keeps the token stable across redeploys.
 
 Deploy:
 
@@ -105,9 +94,9 @@ node scripts/deploy.cjs
 This creates:
 - **API Gateway** — Permanent HTTPS endpoint
 - **Lambda** — MCP server (Node.js 20, 256MB, 30s timeout)
-- **DynamoDB** — Token storage with TTL auto-cleanup
+- **DynamoDB** — Token storage; TTL on the `ttl` attribute cleans up pending sign-ins
 
-Then configure Claude Desktop to use the **wrapper**:
+Then configure Claude Desktop to use the **wrapper**, giving it the endpoint and the token:
 
 ```json
 {
@@ -116,12 +105,15 @@ Then configure Claude Desktop to use the **wrapper**:
       "command": "node",
       "args": ["/path/to/TeamSnapMCP/dist/wrapper.js"],
       "env": {
-        "TEAMSNAP_MCP_ENDPOINT": "https://your-api-id.execute-api.us-east-1.amazonaws.com/mcp"
+        "TEAMSNAP_MCP_ENDPOINT": "https://your-api-id.execute-api.us-east-1.amazonaws.com/mcp",
+        "TEAMSNAP_MCP_TOKEN": "the-MCP_AUTH_TOKEN-value"
       }
     }
   }
 }
 ```
+
+> **The API Gateway URL is public.** The bearer token is the only thing between the internet and your team's roster, parent contacts, and the ability to email the team as you. Treat it like a password, and redeploy with a new `MCP_AUTH_TOKEN` if it leaks.
 
 ### 3. Authenticate
 
@@ -133,7 +125,7 @@ A browser window will open for OAuth login. Once you authorize, you're connected
 
 | Tool | Description | Required args |
 |------|-------------|---------------|
-| `teamsnap_auth` | Connect to TeamSnap via OAuth | — |
+| `teamsnap_auth` | Connect to TeamSnap via OAuth (credentials from the server environment) | — |
 | `teamsnap_auth_status` | Check connection status | — |
 | `teamsnap_logout` | Disconnect | — |
 | `teamsnap_list_teams` | List all your teams | — |
@@ -240,17 +232,23 @@ AWS Deployment:
 | `TEAMSNAP_CLIENT_SECRET` | Yes (local) | — | OAuth Client Secret |
 | `TEAMSNAP_CALLBACK_PORT` | No | `8374` | Local OAuth callback port |
 | `TEAMSNAP_REDIRECT_URI` | No | — | Override redirect URI (for tunnels) |
-| `TEAMSNAP_MCP_ENDPOINT` | AWS wrapper only | — | API Gateway endpoint URL |
+| `TEAMSNAP_MCP_ENDPOINT` | AWS wrapper only | — | API Gateway endpoint URL (must be `https://`) |
+| `TEAMSNAP_MCP_TOKEN` | AWS wrapper only | — | Bearer token sent to the AWS endpoint; must equal the Lambda's `MCP_AUTH_TOKEN` |
+| `MCP_AUTH_TOKEN` | AWS deploy / Lambda | generated | Shared secret (≥ 32 chars) the Lambda requires on every `/mcp` request. With it unset the Lambda refuses all MCP requests. |
 | `TEAMSNAP_TIMEZONE` | No | — | Your personal ("viewer") timezone. Events are always localized to their own timezone first (from the API); if this variable is set to a different IANA zone, tools add a second `viewer` field so you can see both. Useful when traveling. |
 
 ## Security
 
-- **Encryption** — Local tokens encrypted with AES-256-GCM (scrypt key derivation)
-- **OAuth scope** — `read write` scope requested from TeamSnap; writes are gated behind `preview`/`confirm` (see [Write Tools & Safety](#write-tools--safety))
-- **No hardcoded credentials** — All secrets loaded from environment variables
-- **CSRF protection** — OAuth state parameter validation
-- **Auto-cleanup** — DynamoDB TTL removes stale pending auth after 10 minutes
-- **File permissions** — Local credentials saved with `0600` (owner-only)
+What protects what:
+
+- **Local credentials file** — `~/.teamsnap-mcp/credentials.json` holds your TeamSnap tokens *and* OAuth client secret. It is written `0600` (owner-only), and that file permission is the real protection. The contents are AES-256-GCM encrypted, but the key is derived from your username, so treat the encryption as obfuscation against casual reads, not as protection from anyone who can read the file as you.
+- **Local OAuth callback** — listens on `127.0.0.1` only, for at most five minutes, and validates the OAuth `state` parameter.
+- **Client secret never travels through chat** — `teamsnap_auth` takes no arguments; credentials come from the server's environment.
+- **AWS endpoint** — every `/mcp` request must carry `Authorization: Bearer <MCP_AUTH_TOKEN>`; the Lambda refuses all MCP requests if no token is configured. The token is a single shared secret: anyone holding it has full use of the server.
+- **AWS OAuth callback** — only completes a sign-in that `teamsnap_auth` started (an authenticated call) within the last 10 minutes; the query string is never logged and nothing from it is echoed unescaped. In DynamoDB the TeamSnap tokens and client secret are stored unencrypted at the application level (DynamoDB's own at-rest encryption applies).
+- **OAuth scope** — the full `read write` scope is requested from TeamSnap.
+- **Write rails are advisory** — `preview` and `confirm` are arguments the model supplies, so they guard against accidents, not against a model that decides to pass `preview: false, confirm: true`. Keep your MCP client's per-call approval prompt enabled for the write tools.
+- **The wrapper never retries tool calls** — only `tools/list` is retried, so a lost response can't turn into a duplicate announcement.
 
 ## Development
 
