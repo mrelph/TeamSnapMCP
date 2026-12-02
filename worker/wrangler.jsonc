@@ -27,7 +27,12 @@
     // Optional viewer timezone for event times, e.g. "America/New_York".
     // "TEAMSNAP_TIMEZONE": ""
   },
-  // Logs are on for troubleshooting, but invocation logs are off: they record
-  // each request's URL, and the OAuth callback URLs carry single-use codes.
-  "observability": { "enabled": true, "logs": { "invocation_logs": false } }
+  // Logs are on for troubleshooting. The OAuth callback URLs carry single-use
+  // codes in their query strings, so query strings are stripped from logged
+  // and traced URLs, and invocation logs (one entry per request URL) are off.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "invocation_logs": false }
+  }
 }

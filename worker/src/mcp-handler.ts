@@ -97,9 +97,30 @@ export function createMcpHandler(config: Config): ExportedHandler<Env> & { fetch
       // Re-check the allowlist on every request, not only at sign-in: changing
       // ALLOWED_GITHUB_ID must cut off tokens that were issued before.
       if (!props || typeof props.githubId !== "string" || !isAllowedId(config, props.githubId)) {
+        // The token is valid but its grant does not name the allowed account:
+        // it was issued by an earlier version, or ALLOWED_GITHUB_ID changed.
+        // Signing in again is the only way to get a grant that passes.
         return Response.json(
-          { jsonrpc: "2.0", id: null, error: { code: -32001, message: "This account is not allowed to use this server." } },
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32001,
+              message:
+                "This sign-in is not allowed to use this server. If the server was upgraded or reconfigured, remove the connector and add it again to sign in afresh.",
+            },
+          },
           { status: 403 }
+        );
+      }
+
+      // Stateless server: every exchange is one POST answered with JSON. There
+      // is no session to stream to (GET) or to end (DELETE); answering GET with
+      // an event stream would hold a connection open that nothing ever writes to.
+      if (request.method !== "POST") {
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Method not allowed." } },
+          { status: 405, headers: { Allow: "POST" } }
         );
       }
       const auth: AuthProps = { githubId: props.githubId, githubLogin: String(props.githubLogin ?? "") };

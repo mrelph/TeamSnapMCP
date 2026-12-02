@@ -90,40 +90,72 @@ export class KvTeamSnapClient implements TeamSnapClientLike {
   /** Tokens are loaded per request; nothing to re-read mid-request. */
   reloadCredentials(): void {}
 
+  /**
+   * Re-read the stored record after a refresh attempt that we cannot use, and
+   * decide whether the request can carry on.
+   *
+   * - Unchanged record: nothing happened elsewhere; the caller decides.
+   * - Same TeamSnap account, different tokens: another request refreshed
+   *   first. Its tokens are good, so use them. Failing here would tell the
+   *   user to re-link an account that is linked and working.
+   * - Gone, or a different account: the user disconnected or re-linked while
+   *   this request was in flight. Do not write, and do not carry on with
+   *   tokens the request did not start with.
+   */
+  private async reconcile(usedRefreshToken: string): Promise<"unchanged" | "adopted" | "superseded"> {
+    const mine = this.tokens;
+    const current = await loadTokens(this.env, this.githubId);
+    if (current && current.refreshToken === usedRefreshToken) return "unchanged";
+    const sameAccount =
+      !!current && !!mine?.teamsnapUserId && current.teamsnapUserId === mine.teamsnapUserId && !!current.accessToken;
+    this.tokens = current;
+    return sameAccount ? "adopted" : "superseded";
+  }
+
   private async refreshToken(): Promise<{ accessToken: string; refreshToken?: string; expiresAt?: number } | null> {
-    if (!this.tokens?.refreshToken) return null;
+    const usedRefreshToken = this.tokens?.refreshToken;
+    if (!this.tokens || !usedRefreshToken) return null;
+    const adopted = () => {
+      const t = this.tokens!;
+      return { accessToken: t.accessToken, refreshToken: t.refreshToken, expiresAt: t.expiresAt };
+    };
     try {
       const response = await fetch(TOKEN_URL, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
           grant_type: "refresh_token",
-          refresh_token: this.tokens.refreshToken,
+          refresh_token: usedRefreshToken,
           client_id: this.env.TEAMSNAP_CLIENT_ID,
           client_secret: this.env.TEAMSNAP_CLIENT_SECRET,
         }),
       });
-      if (!response.ok) return null;
-      const data = (await response.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
+      const data = response.ok
+        ? ((await response.json().catch(() => null)) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null)
+        : null;
+      // No usable token came back: TeamSnap refused the refresh token (another
+      // request may have used it first), or answered without an access token.
+      // Never store such a response.
+      if (!data || typeof data.access_token !== "string" || data.access_token === "") {
+        return (await this.reconcile(usedRefreshToken)) === "adopted" ? adopted() : null;
+      }
+
       const updated: StoredTeamSnapTokens = {
         ...this.tokens,
         accessToken: data.access_token,
-        refreshToken: data.refresh_token ?? this.tokens.refreshToken,
-        expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : undefined,
+        refreshToken: typeof data.refresh_token === "string" && data.refresh_token !== "" ? data.refresh_token : usedRefreshToken,
+        expiresAt: typeof data.expires_in === "number" ? Date.now() + data.expires_in * 1000 : undefined,
         updatedAt: Date.now(),
       };
-      // The refresh took a network round trip. If the stored record changed
-      // meanwhile (the user disconnected, or linked a different account), this
-      // result is stale: writing it back would undo that. Drop it instead.
-      const usedRefreshToken = this.tokens.refreshToken;
-      const current = await loadTokens(this.env, this.githubId);
-      if (!current || current.refreshToken !== usedRefreshToken) {
-        this.tokens = current;
-        return null;
-      }
+      // The refresh took a network round trip, and the stored record may have
+      // changed meanwhile. Only write if it has not. This is best effort: KV
+      // reads can lag a recent write and there is no compare-and-set.
+      const outcome = await this.reconcile(usedRefreshToken);
+      if (outcome === "adopted") return adopted();
+      if (outcome === "superseded") return null;
       await saveTokens(this.env, this.githubId, updated);
       this.tokens = updated;
-      return { accessToken: updated.accessToken, refreshToken: data.refresh_token, expiresAt: updated.expiresAt };
+      return { accessToken: updated.accessToken, refreshToken: updated.refreshToken, expiresAt: updated.expiresAt };
     } catch {
       return null;
     }
