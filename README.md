@@ -124,7 +124,11 @@ Then configure Claude Desktop to use the **wrapper**, giving it the endpoint and
 
 Earlier versions left `/mcp` open. Moving to this version changes several things at once:
 
-- **Redeploy, then give the wrapper the token.** Add `TEAMSNAP_MCP_TOKEN` to the wrapper's environment; without it the wrapper exits at startup.
+- **Deploy to the region your existing stack is in.** `scripts/deploy.cjs` uses `AWS_REGION` and defaults to `us-west-2`; it does not read the region from your AWS profile. The old `aws/deploy.sh` always used `us-east-1`. If you run the script against a different region it builds a second stack there and leaves the original, still unauthenticated, running. The script prints the region it is using, says whether it is updating or creating the function, and stops if it finds an existing function in `us-east-1` while creating one in the default region. For any other region, check the output says "Updating the existing function".
+- **Redeploy, then give the wrapper the token.** Add `TEAMSNAP_MCP_TOKEN` to the wrapper's environment; without it the wrapper exits at startup. If the token is wrong, the wrapper reports that the server rejected it.
+- **Check which TeamSnap account is linked.** While `/mcp` was open, anyone who found the URL could have linked their own TeamSnap account in place of yours. The upgrade does not remove an account that is already linked. Run `teamsnap_auth_status` after upgrading; if the account is not yours, run `teamsnap_logout` and then `teamsnap_auth`.
+- **A redeploy keeps what is already on the Lambda.** With nothing exported, the bearer token, `TEAMSNAP_CLIENT_ID` and `TEAMSNAP_CLIENT_SECRET` stay as they are. Export a value only to change it.
+- **The deploying identity needs two more DynamoDB permissions:** `dynamodb:DescribeTimeToLive` and `dynamodb:UpdateTimeToLive` on the table, because the script now enables TTL.
 - **Sign-in links issued before the upgrade stop working.** Run `teamsnap_auth` again if you had one pending.
 - **If you deployed with the old `aws/deploy.sh`** (now removed): it stored credentials under a different key, so run `teamsnap_auth` once to link TeamSnap again. It also attached `AmazonDynamoDBFullAccess` to the Lambda role. The current script reuses an existing role without changing its policies, so detach that managed policy yourself and keep only the table-scoped inline policy.
 - **`/auth` no longer exists.** Sign-in starts from the `teamsnap_auth` tool, which is behind the bearer token.

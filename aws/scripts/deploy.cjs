@@ -7,6 +7,7 @@ const { execSync } = require("child_process");
 const { join } = require("path");
 const { randomBytes } = require("crypto");
 const archiver = require("archiver");
+const { LEGACY_REGION, chooseAuthToken, lambdaEnvironment, authTokenMessage } = require("./deploy-lib.cjs");
 
 function zipFile(srcPath, destZipPath) {
   return new Promise((resolve, reject) => {
@@ -22,15 +23,15 @@ function zipFile(srcPath, destZipPath) {
 
 const PROJECT_ROOT = join(__dirname, "..");
 const REGION = process.env.AWS_REGION || "us-west-2";
+// True when the region came from the default, not from the caller.
+const REGION_DEFAULTED = !process.env.AWS_REGION;
 const TABLE_NAME = "teamsnap-mcp-tokens";
 const FUNCTION_NAME = "teamsnap-mcp";
 const ROLE_NAME = "teamsnap-mcp-lambda-role";
 const API_NAME = "teamsnap-mcp-api";
 
 // Shared secret the Lambda requires as `Authorization: Bearer <token>` on every
-// /mcp request. Resolved in deployLambda(): an exported MCP_AUTH_TOKEN wins,
-// otherwise the token already on the deployed Lambda is kept (so a redeploy
-// never silently rotates it and strands clients), otherwise one is generated.
+// /mcp request. Resolved in deployLambda() by chooseAuthToken() (deploy-lib.cjs).
 if (process.env.MCP_AUTH_TOKEN && process.env.MCP_AUTH_TOKEN.length < 32) {
   console.error("MCP_AUTH_TOKEN must be at least 32 characters.");
   process.exit(1);
@@ -155,18 +156,39 @@ async function buildLambda() {
   console.log("  Build complete");
 }
 
-async function resolveAuthToken() {
-  if (process.env.MCP_AUTH_TOKEN) {
-    return { token: process.env.MCP_AUTH_TOKEN, source: "provided" };
-  }
+// The env variables on the deployed Lambda, or null if it does not exist yet.
+async function existingLambdaEnv() {
   try {
     const { Configuration } = await lambda.send(new GetFunctionCommand({ FunctionName: FUNCTION_NAME }));
-    const existing = Configuration?.Environment?.Variables?.MCP_AUTH_TOKEN;
-    if (existing && existing.length >= 32) return { token: existing, source: "kept" };
+    return Configuration?.Environment?.Variables || {};
   } catch (err) {
     if (err.name !== "ResourceNotFoundException") throw err;
+    return null;
   }
-  return { token: randomBytes(32).toString("hex"), source: "generated" };
+}
+
+// The removed aws/deploy.sh always deployed to us-east-1, and its /mcp endpoint
+// had no authentication. Creating a fresh stack in another region would leave
+// that one running and open, so look for it before creating anything here.
+async function checkForLegacyDeployment() {
+  if (REGION === LEGACY_REGION) return;
+  let found = false;
+  try {
+    await new LambdaClient({ region: LEGACY_REGION }).send(new GetFunctionCommand({ FunctionName: FUNCTION_NAME }));
+    found = true;
+  } catch {
+    // Not there, or this identity cannot look. Either way, nothing to report.
+  }
+  if (!found) return;
+  console.error(`\n⚠️  A "${FUNCTION_NAME}" Lambda already exists in ${LEGACY_REGION}, and none in ${REGION}.`);
+  console.error(`   Deploying here would create a second stack and leave that one as it is.`);
+  console.error(`   If it predates this version, its /mcp endpoint accepts requests without a token.`);
+  console.error(`   To upgrade it:  AWS_REGION=${LEGACY_REGION} node scripts/deploy.cjs`);
+  if (REGION_DEFAULTED) {
+    console.error(`   To deploy a separate stack in ${REGION} anyway, set AWS_REGION=${REGION} explicitly.`);
+    throw new Error(`Refusing to create a new stack in the default region while one exists in ${LEGACY_REGION}`);
+  }
+  console.error(`   Continuing in ${REGION} because AWS_REGION is set. Remove the ${LEGACY_REGION} stack if it is no longer used.\n`);
 }
 
 // A configuration update is refused while a code update is still in progress,
@@ -187,7 +209,25 @@ async function waitForLambdaUpdate() {
 async function deployLambda(roleArn) {
   console.log("Deploying Lambda...");
 
-  authToken = await resolveAuthToken();
+  const existingEnv = await existingLambdaEnv();
+  const functionExists = existingEnv !== null;
+  if (functionExists) {
+    console.log(`  Updating the existing function in ${REGION}`);
+  } else {
+    console.log(`  No function in ${REGION} yet: creating a new one`);
+  }
+
+  authToken = chooseAuthToken(process.env.MCP_AUTH_TOKEN, existingEnv, () => randomBytes(32).toString("hex"));
+  const { variables, missing } = lambdaEnvironment({
+    existing: existingEnv,
+    env: process.env,
+    tableName: TABLE_NAME,
+    token: authToken.token,
+  });
+  if (missing.length > 0) {
+    console.log(`  ⚠️  ${missing.join(" and ")} not exported and not already on the Lambda.`);
+    console.log(`     teamsnap_auth will fail until you export them and deploy again.`);
+  }
 
   const zipFile = readFileSync(join(PROJECT_ROOT, "lambda.zip"));
 
@@ -199,22 +239,9 @@ async function deployLambda(roleArn) {
     Timeout: 30,
     MemorySize: 256,
     Environment: {
-      Variables: {
-        DYNAMODB_TABLE: TABLE_NAME,
-        TEAMSNAP_CLIENT_ID: process.env.TEAMSNAP_CLIENT_ID || "",
-        TEAMSNAP_CLIENT_SECRET: process.env.TEAMSNAP_CLIENT_SECRET || "",
-        MCP_AUTH_TOKEN: authToken.token,
-      }
+      Variables: variables,
     }
   };
-
-  let functionExists = false;
-  try {
-    await lambda.send(new GetFunctionCommand({ FunctionName: FUNCTION_NAME }));
-    functionExists = true;
-  } catch (err) {
-    if (err.name !== "ResourceNotFoundException") throw err;
-  }
 
   if (functionExists) {
     await lambda.send(new UpdateFunctionCodeCommand({
@@ -243,6 +270,12 @@ async function deployLambda(roleArn) {
     if (!ready) await new Promise(r => setTimeout(r, 2000));
   }
   console.log("  Function is active");
+
+  // Report the token now that it is on the Lambda. If a later step fails, a
+  // generated token has still been shown.
+  console.log("");
+  for (const line of authTokenMessage(authToken, process.stdout.isTTY)) console.log(line);
+  console.log("");
 
   const accountId = roleArn.split(":")[4];
   return `arn:aws:lambda:${REGION}:${accountId}:function:${FUNCTION_NAME}`;
@@ -330,6 +363,12 @@ async function createAPIGateway(lambdaArn) {
 
 async function main() {
   console.log("\n🚀 TeamSnap MCP AWS Deployment\n");
+  console.log(`Region: ${REGION}${REGION_DEFAULTED ? " (default; set AWS_REGION to change it)" : ""}\n`);
+
+  // Before creating anything: an upgrade that lands in the wrong region would
+  // build a second stack and leave the old one running.
+  if ((await existingLambdaEnv()) === null) await checkForLegacyDeployment();
+
 
   await createDynamoDBTable();
   const roleArn = await createIAMRole();
@@ -345,20 +384,6 @@ async function main() {
   console.log(`   1. Update TeamSnap app redirect URI to: ${endpoint}/callback`);
   console.log(`   2. Configure Claude Desktop with the MCP endpoint`);
   console.log(`   3. Set TEAMSNAP_MCP_TOKEN in the wrapper's env to the MCP auth token`);
-  if (authToken.source === "provided") {
-    console.log(`\n🔑 MCP auth token: using the MCP_AUTH_TOKEN you provided.`);
-  } else if (authToken.source === "kept") {
-    console.log(`\n🔑 MCP auth token: unchanged (kept the token already on the Lambda).`);
-    console.log(`   To rotate it, export a new MCP_AUTH_TOKEN and deploy again.`);
-  } else if (process.stdout.isTTY) {
-    console.log(`\n🔑 MCP auth token (generated, shown once; save it now):`);
-    console.log(`   ${authToken.token}`);
-  } else {
-    // Not a terminal: this output is probably being captured in a build log,
-    // so don't write a full-access credential into it.
-    console.log(`\n🔑 MCP auth token: generated, but not printed because output is not a terminal.`);
-    console.log(`   Read MCP_AUTH_TOKEN from the Lambda's configuration, or export one and deploy again.`);
-  }
 }
 
 main().catch(err => {

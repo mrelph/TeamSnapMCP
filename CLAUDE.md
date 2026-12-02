@@ -40,11 +40,12 @@ AWS package (separate, in `aws/`, run `npm install` there first):
 - **OAuth scope:** `read write` requested. Tokens issued before write support have `read` only → first write returns `reauthentication_required`; re-run `teamsnap_auth`.
 - **Availability status codes:** TeamSnap `status_code` uses numeric `0` for "no" (falsy). Use `??`, never `||`, when reading it.
 - **Local OAuth callback** needs an HTTPS redirect (tunnel, e.g. cloudflared) on port `8374` (`TEAMSNAP_CALLBACK_PORT`); AWS deploy gives a permanent API Gateway callback instead.
-- **AWS region:** `deploy.cjs` defaults to `us-west-2` (`AWS_REGION` overrides); README examples show `us-east-1`. Confirm the region before deploying.
+- **AWS region:** `deploy.cjs` defaults to `us-west-2` (`AWS_REGION` overrides); README examples show `us-east-1`, and the removed `deploy.sh` always used it. The script refuses to create a stack in the default region while a function exists in `us-east-1`. Confirm the region before deploying.
 - **AWS `/mcp` requires a bearer token:** `aws/src/lambda.ts` rejects requests without `Authorization: Bearer $MCP_AUTH_TOKEN` and fails closed if the variable is unset; `wrapper.ts` sends `TEAMSNAP_MCP_TOKEN`. Never add an unauthenticated route that reaches `handleTool`.
 - **The client proxy binds methods:** `teamsnapClient` forwards to the registered client and binds functions to it. Returning them unbound makes `this` the proxy, and assignments (reload, logout) silently miss the real client.
 - **AWS pending sign-ins** are consumed with a delete that returns the old row (`consumePendingAuth`) and expire by an explicit check; do not go back to get-then-delete or rely on DynamoDB TTL timing.
-- **Never retry `tools/call` in the wrapper** — it may be a write; only `tools/list` is retried.
+- **Never retry `tools/call` in the wrapper** — it may be a write; only `tools/list` is retried, and a 401/403 is never retried. The logic is in `src/utils/remoteCall.ts` (tested); `packages/mcp-client/src/index.ts` carries a hand-kept copy, so change both.
+- **AWS deploy decisions live in `aws/scripts/deploy-lib.cjs`** (token choice, Lambda env, what is printed), shared by `deploy.cjs` and `deploy.js` and tested in `tests/aws/deploy-lib.test.ts`. A redeploy must carry over the Lambda's existing env; `UpdateFunctionConfiguration` replaces the whole set.
 - **Escape anything reflected into HTML** (`src/utils/html.ts`) and never log callback query strings (they carry the OAuth code).
 - **Not published to npm:** neither `teamsnap-mcp` nor `@teamsnap/mcp-server` exists on the registry. Don't document `npx` installs for them.
 - **Secrets** come only from env (`TEAMSNAP_CLIENT_ID`, `TEAMSNAP_CLIENT_SECRET`, etc.). `.env` and `aws/.env` are gitignored; never commit them.

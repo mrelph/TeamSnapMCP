@@ -2,7 +2,7 @@
 
 /**
  * Local MCP stdio bridge for the AWS-hosted TeamSnap MCP server.
- * Allows Claude Desktop to use the remote MCP via: npx -y teamsnap-mcp
+ * Allows Claude Desktop to use the remote MCP over stdio.
  *
  * Requires TEAMSNAP_MCP_ENDPOINT env var pointing to the API Gateway URL.
  */
@@ -54,6 +54,17 @@ interface MCPResponse {
   error?: { code: number; message: string };
 }
 
+/** The remote server refused the bearer token. Retrying cannot help. */
+class RemoteAuthError extends Error {
+  constructor(status: number) {
+    super(
+      `The remote server rejected the bearer token (HTTP ${status}). ` +
+        "Check that TEAMSNAP_MCP_TOKEN matches the MCP_AUTH_TOKEN on the deployed server."
+    );
+    this.name = "RemoteAuthError";
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -91,6 +102,11 @@ async function callRemoteMCP(
 
       clearTimeout(timeoutId);
 
+      // A refused token is not a cold start: the next attempt would be
+      // refused too, so fail now with an error that says what to fix.
+      if (response.status === 401 || response.status === 403) {
+        throw new RemoteAuthError(response.status);
+      }
       if (!response.ok) {
         throw new Error(`MCP request failed: ${response.status} ${response.statusText}`);
       }
@@ -106,6 +122,7 @@ async function callRemoteMCP(
       lastError = error instanceof Error ? error : new Error(String(error));
       console.error(`Attempt ${attempt + 1}/${attempts} failed for ${method}: ${lastError.message}`);
 
+      if (lastError instanceof RemoteAuthError) break;
       if (attempt < attempts - 1) {
         await sleep(RETRY_DELAY_MS * (attempt + 1));
       }
@@ -132,6 +149,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     const result = await callRemoteMCP("tools/list", undefined, { retry: true }) as { tools: unknown[] };
     return result;
   } catch (error) {
+    // A refused token must be visible to the user. An empty tool list would
+    // look like a healthy server that simply has no tools.
+    if (error instanceof RemoteAuthError) throw error;
     console.error("tools/list failed after retries:", error);
     return { tools: [] };
   }
