@@ -1,9 +1,10 @@
 import { TeamSnapCore, type CoreCredentials } from "../../src/api/core.js";
 import { ENDPOINTS, TOKEN_URL } from "../../src/api/endpoints.js";
 import type { ParsedItem } from "../../src/api/types.js";
+import type { TeamSnapClientLike } from "../../src/api/registry.js";
 import { loadCredentials, saveCredentials, type StoredCredentials } from "./dynamodb.js";
 
-export class TeamSnapClient {
+export class TeamSnapClient implements TeamSnapClientLike {
   private credentials: StoredCredentials | null = null;
   private readonly core: TeamSnapCore;
 
@@ -28,6 +29,13 @@ export class TeamSnapClient {
       clientSecret: this.credentials.clientSecret,
     };
   }
+
+  /**
+   * The shared handlers call this when a tool runs unauthenticated (the local
+   * client re-reads its credentials file). Here credentials are loaded per
+   * invocation, so there is nothing to do; without the method the call threw.
+   */
+  reloadCredentials(): void {}
 
   isAuthenticated(): boolean {
     return this.credentials !== null && !!this.credentials.accessToken;

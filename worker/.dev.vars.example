@@ -1,0 +1,8 @@
+# Copy to .dev.vars for `wrangler dev`. In production set these with
+# `wrangler secret put <NAME>`. Never commit real values.
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+TEAMSNAP_CLIENT_ID=
+TEAMSNAP_CLIENT_SECRET=
+# 32 random bytes, base64: openssl rand -base64 32
+TOKEN_ENCRYPTION_KEY=

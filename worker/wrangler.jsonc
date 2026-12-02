@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "teamsnap-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // nodejs_compat: the shared handlers read process.env.
+  // global_fetch_strictly_public: required by the OAuth provider when it
+  // fetches Client ID Metadata Documents, so those fetches can't reach
+  // private addresses.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "kv_namespaces": [
+    // OAuth grants, tokens (hashed) and registered clients.
+    { "binding": "OAUTH_KV" },
+    // TeamSnap access/refresh tokens and short-lived pending sign-ins.
+    { "binding": "TEAMSNAP_KV" }
+  ],
+  "vars": {
+    // The public origin of this Worker, no trailing slash. Tokens are bound to
+    // "<PUBLIC_URL>/mcp", so set it before the first sign-in and keep it stable.
+    "PUBLIC_URL": "",
+    // Numeric id of the one GitHub account allowed to sign in. Find yours at
+    // https://api.github.com/users/<username> ("id"). Authorization uses the
+    // id, not the username, because usernames can be renamed and re-registered.
+    "ALLOWED_GITHUB_ID": ""
+    // Optional, display only: the username shown on the consent page.
+    // "GITHUB_LOGIN_HINT": ""
+    // Optional viewer timezone for event times, e.g. "America/New_York".
+    // "TEAMSNAP_TIMEZONE": ""
+  },
+  // Logs are on for troubleshooting. The OAuth callback URLs carry single-use
+  // codes in their query strings, so query strings are stripped from logged
+  // and traced URLs, and invocation logs (one entry per request URL) are off.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "invocation_logs": false }
+  }
+}

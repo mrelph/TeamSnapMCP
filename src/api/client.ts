@@ -3,8 +3,9 @@ import { loadCredentials, saveCredentials, type StoredCredentials } from "../uti
 import { TeamSnapCore, type CoreCredentials } from "./core.js";
 import { ENDPOINTS, TOKEN_URL } from "./endpoints.js";
 import type { ParsedItem } from "./types.js";
+import { teamsnapClient, _setTeamSnapClient, type TeamSnapClientLike } from "./registry.js";
 
-export class TeamSnapClient {
+export class TeamSnapClient implements TeamSnapClientLike {
   private credentials: StoredCredentials | null = null;
   private readonly core: TeamSnapCore;
 
@@ -116,13 +117,8 @@ export class TeamSnapClient {
   }
 }
 
-let _client: TeamSnapClient = new TeamSnapClient();
-export const teamsnapClient = new Proxy({} as TeamSnapClient, {
-  get(_target, prop, _receiver) {
-    return Reflect.get(_client, prop, _client);
-  },
-});
-
-export function _setTeamSnapClient(c: TeamSnapClient): void {
-  _client = c;
-}
+// Importing this module registers the file-backed client as the active one.
+// Handlers import the proxy from ./registry.js (which has no Node-only
+// dependencies); the re-exports keep existing imports of this module working.
+_setTeamSnapClient(new TeamSnapClient());
+export { teamsnapClient, _setTeamSnapClient };
