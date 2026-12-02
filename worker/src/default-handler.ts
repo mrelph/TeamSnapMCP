@@ -3,7 +3,7 @@ import {
   CimdFetchError,
   authorizationErrorRedirect,
 } from "@cloudflare/workers-oauth-provider";
-import { isAllowedLogin, type AuthProps, type Config, type Env } from "./env.js";
+import { isAllowedId, type AuthProps, type Config, type Env } from "./env.js";
 import { fetchGitHubUser, githubAuthorizeUrl, newPkceVerifier } from "./github.js";
 import { consentPage, messagePage, pageHeaders } from "./pages.js";
 import { finishTeamSnapLink } from "./teamsnap-link.js";
@@ -24,7 +24,7 @@ async function showConsent(request: Request, env: Env, config: Config): Promise<
   const authRequest = await oauth.parseAuthRequest(request);
   const details = await oauth.describeConsent(authRequest);
   const consent = await oauth.beginConsent(authRequest);
-  return new Response(consentPage(details, consent.handle, config.allowedLogin), {
+  return new Response(consentPage(details, consent.handle, config.loginHint), {
     headers: pageHeaders(consent.headers),
   });
 }
@@ -73,7 +73,7 @@ async function handleGitHubCallback(request: Request, env: Env, config: Config):
       resumed.headers
     );
   }
-  if (!isAllowedLogin(config, user.login)) {
+  if (!isAllowedId(config, user.id)) {
     return redirect(
       authorizationErrorRedirect(original, "access_denied", "This GitHub account is not allowed to use this server."),
       resumed.headers

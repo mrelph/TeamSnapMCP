@@ -9,7 +9,8 @@ export default defineConfig({
         // Test-only values. Outbound requests to GitHub and TeamSnap are mocked.
         bindings: {
           PUBLIC_URL: "https://mcp.example.test",
-          ALLOWED_GITHUB_LOGIN: "Allowed-User",
+          ALLOWED_GITHUB_ID: "4242",
+          GITHUB_LOGIN_HINT: "allowed-user",
           GITHUB_CLIENT_ID: "gh-client-id",
           GITHUB_CLIENT_SECRET: "gh-client-secret",
           TEAMSNAP_CLIENT_ID: "ts-client-id",

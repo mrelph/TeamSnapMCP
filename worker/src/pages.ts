@@ -20,9 +20,10 @@ export function pageHeaders(extra?: Headers): Headers {
   headers.set("Cache-Control", "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
-  if (!headers.has("Content-Security-Policy")) {
-    headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
-  }
+  // Always our own policy, even when the OAuth library supplied one: its
+  // header only forbids framing, and keeping it would leave scripts allowed.
+  // Ours forbids framing too.
+  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
   if (!headers.has("X-Frame-Options")) headers.set("X-Frame-Options", "DENY");
   return headers;
 }
@@ -38,7 +39,7 @@ export function messagePage(status: number, title: string, message: string): Res
  * The consent page. Everything in `details` may be chosen by the client
  * (dynamic registration or a metadata document), so every value is escaped.
  */
-export function consentPage(details: ConsentDescription, handle: string, allowedLogin: string): string {
+export function consentPage(details: ConsentDescription, handle: string, loginHint: string | null): string {
   const name = escapeHtml(details.clientName);
   const origin = details.clientDomain
     ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.`
@@ -52,7 +53,7 @@ export function consentPage(details: ConsentDescription, handle: string, allowed
 <p>${origin} Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
 <p>It will be able to read your teams, rosters and family contact details, and to create events, change RSVPs and send messages to your team as you.</p>
-<p>If you allow it, you will be asked to sign in with GitHub as <code>${escapeHtml(allowedLogin)}</code>.</p>
+<p>If you allow it, you will be asked to sign in with GitHub${loginHint ? ` as <code>${escapeHtml(loginHint)}</code>` : ""}. Only this server's one configured account is accepted.</p>
 <form method="post">
   <input type="hidden" name="handle" value="${escapeHtml(handle)}">
   <p><button name="decision" value="approve">Allow</button><button name="decision" value="deny">Deny</button></p>

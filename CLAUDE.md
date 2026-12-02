@@ -32,7 +32,7 @@ Worker package (separate, in `worker/`; run `npm install` at the root AND in `wo
 - `src/wrapper.ts` — thin stdio client that forwards to the AWS-hosted server via `TEAMSNAP_MCP_ENDPOINT`; has cold-start retry logic.
 - `src/api/registry.ts` — the client proxy handlers import (`teamsnapClient`) plus `_setTeamSnapClient` and the `TeamSnapClientLike` interface. No Node-only imports. `src/api/client.ts` (file-backed) registers itself on import.
 - `src/tools/handlers/data.ts` — `handleDataToolCall`: every tool except the three auth tools. `handlers/index.ts` adds local sign-in. Lambda and Worker use `data.ts` and implement auth themselves.
-- `worker/` — Cloudflare Worker: `@cloudflare/workers-oauth-provider` in front of `/mcp`, GitHub sign-in restricted to `ALLOWED_GITHUB_LOGIN`, TeamSnap tokens in KV. See `worker/README.md`.
+- `worker/` — Cloudflare Worker: `@cloudflare/workers-oauth-provider` in front of `/mcp`, GitHub sign-in restricted to the numeric `ALLOWED_GITHUB_ID`, TeamSnap tokens in KV. See `worker/README.md`.
 - `aws/src/lambda.ts` — Lambda handler (HTTP/JSON-RPC over API Gateway), `dynamodb.ts` for token storage.
 
 ## Conventions
@@ -46,7 +46,8 @@ Worker package (separate, in `worker/`; run `npm install` at the root AND in `wo
 - **Three runtimes for the same tools:** local = stdio server (`index.ts`); AWS = stdio `wrapper.ts` → API Gateway → Lambda (JSON-RPC); Cloudflare = Worker (Streamable HTTP). Keep all three in mind when changing tool behavior.
 - **Shared handlers must stay runtime-neutral:** nothing under `src/tools/handlers/` (except `auth.ts`), `src/api/core.ts`, `registry.ts`, or `endpoints.ts` may import `node:*` modules or `src/api/client.ts`, or the Worker bundle breaks. Import the client from `api/registry.js`.
 - **Worker token storage is encrypted:** `worker/src/client.ts` must go through `worker/src/crypto.ts` (AES-256-GCM under the `TOKEN_ENCRYPTION_KEY` secret, KV key as AAD). Never write tokens to KV in plaintext, and never fall back to reading plaintext records.
-- **The Worker is single-user by design:** handlers use a module-level client, so `worker/src/env.ts` enforces exactly one allowed login. Don't loosen that without removing the global.
+- **Worker authorization is by numeric GitHub id, never username** (`worker/src/env.ts`), checked at sign-in and on every `/mcp` request.
+- **Worker requests never share a client:** `worker/src/mcp-handler.ts` runs each request inside `requestClient.run(...)` (AsyncLocalStorage) and the registry resolves the client from it. Do not call `_setTeamSnapClient` from the Worker.
 - **Write-tool safety rails:** every write tool is `preview: true` by default (returns payload, no API call). `teamsnap_send_announcement` always needs `confirm: true`; `teamsnap_update_event` needs `confirm: true` only when `patch.is_canceled` is true. POST tools accept optional 60s in-memory `idempotency_key`. See `src/utils/writeSafety.ts`.
 - **OAuth scope:** `read write` requested. Tokens issued before write support have `read` only → first write returns `reauthentication_required`; re-run `teamsnap_auth`.
 - **Availability status codes:** TeamSnap `status_code` uses numeric `0` for "no" (falsy). Use `??`, never `||`, when reading it.

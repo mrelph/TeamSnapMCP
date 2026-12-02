@@ -5,7 +5,7 @@ The same 29 tools as the local server, served as a remote MCP server (Streamable
 Unlike the AWS deployment, there is no shared secret to copy around. MCP clients sign in with OAuth, the sign-in is completed with GitHub, and only one GitHub account (yours) is let through.
 
 ```
-MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it ALLOWED_GITHUB_LOGIN?
+MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it ALLOWED_GITHUB_ID?
                             │
                             └─ /mcp (bearer token issued by this Worker) ──▶ TeamSnap API
 ```
@@ -33,7 +33,7 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
 
 4. **Create a TeamSnap application** at the TeamSnap developer portal with the redirect URI `<PUBLIC_URL>/callback/teamsnap`. Note the client ID and secret.
 
-5. **Edit `wrangler.jsonc`:** set `PUBLIC_URL` (no trailing slash) and `ALLOWED_GITHUB_LOGIN` (your GitHub username, exactly one).
+5. **Edit `wrangler.jsonc`:** set `PUBLIC_URL` (no trailing slash) and `ALLOWED_GITHUB_ID`, the numeric id of your GitHub account. Find it in the `id` field at `https://api.github.com/users/<your-username>`, or with `gh api user --jq .id`. Optionally set `GITHUB_LOGIN_HINT` to your username so the consent page can show which account to use.
 
 6. **Deploy, then add the secrets.** There are five: the two OAuth apps' credentials and a key that encrypts your TeamSnap tokens at rest.
 
@@ -66,7 +66,8 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
 | Name | Kind | Purpose |
 |------|------|---------|
 | `PUBLIC_URL` | var | The Worker's origin, `https://…`, no path. |
-| `ALLOWED_GITHUB_LOGIN` | var | The one GitHub username allowed to sign in. |
+| `ALLOWED_GITHUB_ID` | var | Numeric id of the one GitHub account allowed to sign in. |
+| `GITHUB_LOGIN_HINT` | var, optional | Username shown on the consent page. Display only; never used to authorize. |
 | `TEAMSNAP_TIMEZONE` | var, optional | Viewer timezone for event times (IANA name). |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | secret | The GitHub OAuth App. |
 | `TEAMSNAP_CLIENT_ID`, `TEAMSNAP_CLIENT_SECRET` | secret | The TeamSnap application. |
@@ -85,7 +86,7 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
    scripts/seed-secrets.sh --op-item "op://<vault>/<item>"
    ```
 
-The script reads every value before pushing any, pipes each one to `wrangler secret put` on stdin, and prints only the names. `--only <NAME>` pushes a single secret, for rotation. `--no-op` forces the prompts even when `OP_ITEM` is set.
+The script reads and checks every value before pushing any, pipes each one to `wrangler secret put` on stdin, and prints only the names. The five uploads are separate, so if one fails partway the script says which secrets were updated and which were not; run it again once the cause is fixed. `--only <NAME>` pushes a single secret, for rotation. `--no-op` forces the prompts even when `OP_ITEM` is set.
 
 ## Rotating the encryption key
 
@@ -94,26 +95,26 @@ Cloudflare never shows a secret back to you, so your copy of `TOKEN_ENCRYPTION_K
 ## Security model
 
 - **`/mcp` is unreachable without a token this Worker issued.** `OAuthProvider` answers everything else on that route with `401` and a pointer to the OAuth metadata. No other route reaches a tool.
-- **Only one GitHub account gets a token.** The check runs at sign-in and again on every `/mcp` request, so changing `ALLOWED_GITHUB_LOGIN` cuts off tokens issued earlier. The match is on username; if you ever rename or delete that GitHub account, change the setting first, because GitHub can release old usernames to other people.
+- **Only one GitHub account gets a token, identified by its numeric id.** The check runs at sign-in and again on every `/mcp` request, so changing `ALLOWED_GITHUB_ID` cuts off tokens issued earlier. The id is used instead of the username because a username can be renamed, and a released name can be registered by someone else; the id never changes hands. Renaming your own account changes nothing here.
 - **Consent comes before GitHub.** Any MCP client can register itself, so the consent page shows where access will be sent and is bound to your browser by cookie; an approval posted from elsewhere is refused, as is a GitHub callback arriving in a different browser. Read the page before clicking Allow: a link to `/authorize` that you did not start is someone asking for access to your team.
-- **TeamSnap linking starts from an authenticated tool call.** `/callback/teamsnap` only accepts a single-use state that `teamsnap_auth` issued in the last ten minutes. That state travels through your chat, not a browser cookie, so treat the link like a password until you've used it.
+- **TeamSnap linking starts from an authenticated tool call, and whoever completes the link is the account that gets linked.** `/callback/teamsnap` only accepts a single-use state that `teamsnap_auth` issued in the last ten minutes. That state travels through your chat, not a browser cookie, so it cannot be tied to your browser: treat the link like a password until you've used it, don't forward it, and check `teamsnap_auth_status` afterwards to confirm the linked account is yours. Workers KV has no atomic read-and-delete, so two callbacks arriving at the same instant with the same state could both be processed; each would still need its own valid TeamSnap authorization code.
 - **What is stored where.** The client secrets and the encryption key are Worker secrets, which Cloudflare stores encrypted and never displays again. TeamSnap access and refresh tokens are in `TEAMSNAP_KV`, encrypted by the Worker with AES-256-GCM under `TOKEN_ENCRYPTION_KEY` before they are written. Each ciphertext is bound to its KV key, so it can't be copied onto another record, and a record that fails to authenticate (including a plaintext one planted in KV) is ignored. Reading the KV namespace alone therefore reveals no tokens; someone would also need the Worker secret, which means being able to deploy code to the Worker. The GitHub token is used once to read your username and discarded.
-- **Nothing sensitive is logged or echoed.** Callback query strings are not logged, upstream error bodies are not shown, and every value rendered into HTML is escaped. Pages are served with a no-script Content Security Policy and cannot be framed.
+- **Nothing sensitive is logged or echoed by the Worker's code.** It never logs callback query strings, upstream error bodies are not shown, and every value rendered into HTML is escaped. `wrangler.jsonc` also turns off Cloudflare's invocation logs, which would otherwise record each request URL, including the callback URLs and their single-use codes; if you turn them back on, those URLs are retained with your logs. Every page, including the consent page, is served with a policy that forbids scripts and framing.
 - **The write rails are still advisory.** `preview` and `confirm` are arguments the model sets. Keep per-call approval turned on for the write tools in your MCP client.
 
 ## Limits
 
-- **Single user.** The shared handlers reach TeamSnap through a module-level client, which is only safe when every request belongs to the same person. The configuration enforces one login; do not relax that without removing the global first.
+- **Single user.** The configuration accepts exactly one account id. Each request gets its own TeamSnap client (resolved through `AsyncLocalStorage`), so supporting more accounts would be a configuration and review exercise, not a rewrite; it is not offered today.
 - **`idempotency_key` is best-effort.** The 60-second dedup cache lives in memory in one isolate; a retry may land on another.
 - **Client registration is open.** Any MCP client can register at `/oauth/register` (that is how Claude connects). Registering grants nothing by itself, but it does write to `OAUTH_KV`; unused registrations expire after 90 days.
 - **Full `read write` TeamSnap scope**, as in the other deployments.
-- **Concurrent token refresh is not coordinated.** Two requests that both find the TeamSnap token expired will both refresh it. If TeamSnap rotates refresh tokens, one of them may fail; run the tool again, or `teamsnap_auth` if it persists.
+- **Concurrent token refresh is not coordinated.** Two requests that both find the TeamSnap token expired will both refresh it. If TeamSnap rotates refresh tokens, one of them may fail; run the tool again, or `teamsnap_auth` if it persists. A refresh never writes tokens back over a disconnect or a newer link that happened while it was in flight.
 
 ## Develop
 
 ```sh
 cp .dev.vars.example .dev.vars   # fill in, never commit
-npx wrangler dev --var PUBLIC_URL:http://localhost:8787 --var ALLOWED_GITHUB_LOGIN:<you>
+npx wrangler dev --var PUBLIC_URL:http://localhost:8787 --var ALLOWED_GITHUB_ID:<your numeric id>
 npm run typecheck
 npm test                          # runs in workerd; outbound requests are mocked
 ```

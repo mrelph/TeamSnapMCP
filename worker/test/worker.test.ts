@@ -294,14 +294,55 @@ describe("sign-in", () => {
     expect([...hosts].sort()).toEqual(["api.github.com", "api.teamsnap.com", "auth.teamsnap.com", "github.com"]);
   });
 
-  it("refuses any other GitHub account, and issues no code", async () => {
+  it("refuses a different account that holds the same username, and issues no code", async () => {
     vi.restoreAllMocks();
-    mockOutbound(github("someone-else", 1));
+    // Same login as the allowed account, different numeric id: what a renamed
+    // and re-registered username looks like.
+    mockOutbound(github("allowed-user", 1));
     const clientId = await registerClient();
     const back = await signIn(new Browser(), clientId, VERIFIER);
     expect(back.origin + back.pathname).toBe(CLIENT_REDIRECT);
     expect(back.searchParams.get("error")).toBe("access_denied");
     expect(back.searchParams.get("code")).toBeNull();
+  });
+
+  it("still admits the allowed account after it has been renamed", async () => {
+    vi.restoreAllMocks();
+    mockOutbound(github("brand-new-name", 4242));
+    const clientId = await registerClient();
+    const back = await signIn(new Browser(), clientId, VERIFIER);
+    expect(back.searchParams.get("error")).toBeNull();
+    expect(back.searchParams.get("code")).toBeTruthy();
+  });
+
+  it("will not exchange a code with the wrong PKCE verifier, or the same code twice", async () => {
+    vi.restoreAllMocks();
+    mockOutbound(github("allowed-user"));
+    const clientId = await registerClient();
+    const tokenRequest = (code: string, verifier: string) =>
+      call("/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: clientId,
+          redirect_uri: CLIENT_REDIRECT,
+          code_verifier: verifier,
+          resource: `${ORIGIN}/mcp`,
+        }),
+      });
+
+    const first = (await signIn(new Browser(), clientId, VERIFIER)).searchParams.get("code")!;
+    const wrongVerifier = await tokenRequest(first, "w".repeat(64));
+    expect(wrongVerifier.status).toBe(400);
+    expect(await wrongVerifier.text()).not.toContain("access_token");
+
+    const second = (await signIn(new Browser(), clientId, VERIFIER)).searchParams.get("code")!;
+    expect((await tokenRequest(second, VERIFIER)).status).toBe(200);
+    const replay = await tokenRequest(second, VERIFIER);
+    expect(replay.status).toBe(400);
+    expect(await replay.text()).not.toContain("access_token");
   });
 
   it("returns access_denied when the user clicks Deny, without contacting GitHub", async () => {
@@ -357,7 +398,11 @@ describe("sign-in", () => {
     const html = await consent.text();
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
-    expect(consent.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+    const csp = consent.headers.get("Content-Security-Policy") ?? "";
+    expect(csp).toContain("frame-ancestors 'none'");
+    // Scripts are forbidden outright, not merely absent from the markup.
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).not.toContain("script-src");
   });
 
   it("renders an unknown client locally instead of redirecting", async () => {
@@ -385,15 +430,19 @@ describe("/callback/teamsnap", () => {
 describe("configuration fails closed", () => {
   const good = { ...env } as Env;
 
-  it("accepts a complete configuration and lower-cases the allowlist", () => {
+  it("accepts a complete configuration", () => {
     const config = readConfig(good);
     expect(config.resource).toBe(`${ORIGIN}/mcp`);
-    expect(config.allowedLogin).toBe("allowed-user");
+    expect(config.allowedId).toBe("4242");
+    expect(config.loginHint).toBe("allowed-user");
+    expect(readConfig({ ...good, GITHUB_LOGIN_HINT: undefined }).loginHint).toBeNull();
   });
 
-  it("refuses an empty allowlist, a list of logins, a non-https URL, or a missing secret", () => {
-    expect(() => readConfig({ ...good, ALLOWED_GITHUB_LOGIN: "" })).toThrow(ConfigError);
-    expect(() => readConfig({ ...good, ALLOWED_GITHUB_LOGIN: "a,b" })).toThrow(ConfigError);
+  it("refuses an empty allowlist, a list, a username, a non-https URL, or a missing secret", () => {
+    expect(() => readConfig({ ...good, ALLOWED_GITHUB_ID: "" })).toThrow(ConfigError);
+    expect(() => readConfig({ ...good, ALLOWED_GITHUB_ID: "1,2" })).toThrow(ConfigError);
+    // A username is not accepted where the numeric id belongs.
+    expect(() => readConfig({ ...good, ALLOWED_GITHUB_ID: "allowed-user" })).toThrow(ConfigError);
     expect(() => readConfig({ ...good, PUBLIC_URL: "http://mcp.example.test" })).toThrow(ConfigError);
     expect(() => readConfig({ ...good, PUBLIC_URL: "https://mcp.example.test/path" })).toThrow(ConfigError);
     expect(() => readConfig({ ...good, GITHUB_CLIENT_SECRET: "" })).toThrow(ConfigError);

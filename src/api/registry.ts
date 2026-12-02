@@ -64,6 +64,12 @@ const unauthenticatedClient: TeamSnapClientLike = {
 };
 
 let _client: TeamSnapClientLike = unauthenticatedClient;
+let _resolver: (() => TeamSnapClientLike | undefined) | null = null;
+
+/** The client for the current call: the resolver's, if one is set and has one, else the registered client. */
+function currentClient(): TeamSnapClientLike {
+  return _resolver?.() ?? _client;
+}
 
 /** The active client. Handlers import this; it forwards to whatever is registered. */
 export const teamsnapClient = new Proxy({} as TeamSnapClientLike, {
@@ -72,11 +78,22 @@ export const teamsnapClient = new Proxy({} as TeamSnapClientLike, {
     // like teamsnapClient.reloadCredentials() ran with the proxy as `this`, so
     // its assignments landed on the proxy's empty target: logout and
     // re-authentication never reached the client that makes the API calls.
-    const value = Reflect.get(_client, prop, _client);
-    return typeof value === "function" ? value.bind(_client) : value;
+    const client = currentClient();
+    const value = Reflect.get(client, prop, client);
+    return typeof value === "function" ? value.bind(client) : value;
   },
 });
 
 export function _setTeamSnapClient(c: TeamSnapClientLike): void {
   _client = c;
+}
+
+/**
+ * For runtimes that serve concurrent requests in one process: look the client
+ * up per call (for example from AsyncLocalStorage) instead of sharing one
+ * registered instance. When the resolver returns nothing, the registered
+ * client is used, which is the "not signed in" one unless a runtime set another.
+ */
+export function _setTeamSnapClientResolver(resolver: (() => TeamSnapClientLike | undefined) | null): void {
+  _resolver = resolver;
 }

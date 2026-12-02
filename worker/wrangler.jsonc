@@ -18,10 +18,16 @@
     // The public origin of this Worker, no trailing slash. Tokens are bound to
     // "<PUBLIC_URL>/mcp", so set it before the first sign-in and keep it stable.
     "PUBLIC_URL": "",
-    // The one GitHub username allowed to sign in.
-    "ALLOWED_GITHUB_LOGIN": ""
+    // Numeric id of the one GitHub account allowed to sign in. Find yours at
+    // https://api.github.com/users/<username> ("id"). Authorization uses the
+    // id, not the username, because usernames can be renamed and re-registered.
+    "ALLOWED_GITHUB_ID": ""
+    // Optional, display only: the username shown on the consent page.
+    // "GITHUB_LOGIN_HINT": ""
     // Optional viewer timezone for event times, e.g. "America/New_York".
     // "TEAMSNAP_TIMEZONE": ""
   },
-  "observability": { "enabled": true }
+  // Logs are on for troubleshooting, but invocation logs are off: they record
+  // each request's URL, and the OAuth callback URLs carry single-use codes.
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } }
 }

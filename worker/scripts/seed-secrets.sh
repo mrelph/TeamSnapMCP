@@ -17,6 +17,9 @@
 # Values are piped to wrangler on stdin. They are never placed on a command
 # line, written to disk, or printed.
 set -euo pipefail
+# Never trace: with `bash -x` (or an inherited xtrace) every expanded value,
+# secrets included, would be echoed to stderr.
+{ set +x; } 2>/dev/null
 
 SECRETS=(
   GITHUB_CLIENT_ID
@@ -83,8 +86,15 @@ check_value() {
   fi
   if [ "$name" = TOKEN_ENCRYPTION_KEY ]; then
     # Must decode to exactly 32 bytes (base64 or base64url).
-    local bytes
-    bytes=$(printf '%s' "$value" | tr '_-' '/+' | openssl base64 -d -A 2>/dev/null | wc -c | tr -d ' ') || bytes=0
+    # Accept base64 or base64url, padded or not, as the Worker does: translate
+    # the URL alphabet and restore any padding openssl needs before decoding.
+    local b64 bytes
+    b64=$(printf '%s' "$value" | tr '_-' '/+')
+    case $(( ${#b64} % 4 )) in
+      2) b64="$b64==" ;;
+      3) b64="$b64=" ;;
+    esac
+    bytes=$(printf '%s' "$b64" | openssl base64 -d -A 2>/dev/null | wc -c | tr -d ' ') || bytes=0
     if [ "$bytes" != 32 ]; then
       echo "error: TOKEN_ENCRYPTION_KEY must be 32 bytes, base64-encoded." >&2
       echo "       Generate one with: openssl rand -base64 32" >&2
@@ -126,8 +136,20 @@ for name in "${SECRETS[@]}"; do
   unset value
 done
 
+# Each secret is a separate upload, so a failure partway can leave the Worker
+# with some new values and some old ones. Say exactly which, so a client id is
+# never left paired with the wrong secret without anyone noticing.
 for i in "${!SECRETS[@]}"; do
-  printf '%s' "${values[$i]}" | "${wrangler[@]}" secret put "${SECRETS[$i]}" >/dev/null
+  if ! printf '%s' "${values[$i]}" | "${wrangler[@]}" secret put "${SECRETS[$i]}" >/dev/null; then
+    unset values
+    echo "error: pushing ${SECRETS[$i]} failed." >&2
+    if [ "$i" -gt 0 ]; then
+      echo "       Already updated: ${SECRETS[*]:0:$i}" >&2
+    fi
+    echo "       NOT updated:     ${SECRETS[*]:$i}" >&2
+    echo "       The Worker may now hold a mix of old and new values. Fix the problem and run this again." >&2
+    exit 1
+  fi
   echo "  set ${SECRETS[$i]}" >&2
 done
 unset values

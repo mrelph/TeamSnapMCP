@@ -112,6 +112,15 @@ export class KvTeamSnapClient implements TeamSnapClientLike {
         expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : undefined,
         updatedAt: Date.now(),
       };
+      // The refresh took a network round trip. If the stored record changed
+      // meanwhile (the user disconnected, or linked a different account), this
+      // result is stale: writing it back would undo that. Drop it instead.
+      const usedRefreshToken = this.tokens.refreshToken;
+      const current = await loadTokens(this.env, this.githubId);
+      if (!current || current.refreshToken !== usedRefreshToken) {
+        this.tokens = current;
+        return null;
+      }
       await saveTokens(this.env, this.githubId, updated);
       this.tokens = updated;
       return { accessToken: updated.accessToken, refreshToken: data.refresh_token, expiresAt: updated.expiresAt };
