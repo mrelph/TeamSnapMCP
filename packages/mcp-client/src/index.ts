@@ -2,7 +2,7 @@
 
 /**
  * Local MCP stdio bridge for the AWS-hosted TeamSnap MCP server.
- * Allows Claude Desktop to use the remote MCP via: npx -y teamsnap-mcp
+ * Allows Claude Desktop to use the remote MCP over stdio.
  *
  * Requires TEAMSNAP_MCP_ENDPOINT env var pointing to the API Gateway URL.
  */
@@ -25,7 +25,23 @@ function getEndpoint(): string {
   return endpoint;
 }
 
+function getToken(): string {
+  const token = process.env.TEAMSNAP_MCP_TOKEN;
+  if (!token) {
+    console.error("Error: TEAMSNAP_MCP_TOKEN environment variable is required");
+    console.error("Set it to the MCP_AUTH_TOKEN value your remote server was deployed with.");
+    process.exit(1);
+  }
+  return token;
+}
+
 const AWS_MCP_ENDPOINT = getEndpoint();
+const AWS_MCP_TOKEN = getToken();
+
+if (!AWS_MCP_ENDPOINT.startsWith("https://")) {
+  console.error("Error: TEAMSNAP_MCP_ENDPOINT must be an https:// URL (the bearer token is sent with every request)");
+  process.exit(1);
+}
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 2000;
@@ -38,21 +54,43 @@ interface MCPResponse {
   error?: { code: number; message: string };
 }
 
+/** The remote server refused the bearer token. Retrying cannot help. */
+class RemoteAuthError extends Error {
+  constructor(status: number) {
+    super(
+      `The remote server rejected the bearer token (HTTP ${status}). ` +
+        "Check that TEAMSNAP_MCP_TOKEN matches the MCP_AUTH_TOKEN on the deployed server."
+    );
+    this.name = "RemoteAuthError";
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callRemoteMCP(method: string, params?: unknown): Promise<unknown> {
+async function callRemoteMCP(
+  method: string,
+  params?: unknown,
+  { retry = false }: { retry?: boolean } = {}
+): Promise<unknown> {
   let lastError: Error | undefined;
+  // Only idempotent calls are retried. tools/call may be a write (send an
+  // announcement, create an event): if the first attempt reached TeamSnap but
+  // the response was lost, a blind retry would send it twice.
+  const attempts = retry ? MAX_RETRIES : 1;
 
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
       const response = await fetch(AWS_MCP_ENDPOINT, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${AWS_MCP_TOKEN}`,
+        },
         signal: controller.signal,
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -64,6 +102,11 @@ async function callRemoteMCP(method: string, params?: unknown): Promise<unknown>
 
       clearTimeout(timeoutId);
 
+      // A refused token is not a cold start: the next attempt would be
+      // refused too, so fail now with an error that says what to fix.
+      if (response.status === 401 || response.status === 403) {
+        throw new RemoteAuthError(response.status);
+      }
       if (!response.ok) {
         throw new Error(`MCP request failed: ${response.status} ${response.statusText}`);
       }
@@ -77,9 +120,10 @@ async function callRemoteMCP(method: string, params?: unknown): Promise<unknown>
       return data.result;
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
-      console.error(`Attempt ${attempt + 1}/${MAX_RETRIES} failed for ${method}: ${lastError.message}`);
+      console.error(`Attempt ${attempt + 1}/${attempts} failed for ${method}: ${lastError.message}`);
 
-      if (attempt < MAX_RETRIES - 1) {
+      if (lastError instanceof RemoteAuthError) break;
+      if (attempt < attempts - 1) {
         await sleep(RETRY_DELAY_MS * (attempt + 1));
       }
     }
@@ -102,9 +146,12 @@ const server = new Server(
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   try {
-    const result = await callRemoteMCP("tools/list") as { tools: unknown[] };
+    const result = await callRemoteMCP("tools/list", undefined, { retry: true }) as { tools: unknown[] };
     return result;
   } catch (error) {
+    // A refused token must be visible to the user. An empty tool list would
+    // look like a healthy server that simply has no tools.
+    if (error instanceof RemoteAuthError) throw error;
     console.error("tools/list failed after retries:", error);
     return { tools: [] };
   }
@@ -118,7 +165,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
-      content: [{ type: "text", text: `Error calling ${name}: ${message}. The remote server may be temporarily unavailable — please try again.` }],
+      content: [{ type: "text", text: `Error calling ${name}: ${message}. The call was not retried automatically; if this was a write, check TeamSnap before trying again.` }],
       isError: true,
     };
   }

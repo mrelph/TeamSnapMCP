@@ -4,12 +4,15 @@ import { startOAuthFlow } from "../../auth/oauth.js";
 import { clearCredentials, hasCredentials, loadCredentials } from "../../utils/storage.js";
 import { success, error, type ToolArgs } from "./common.js";
 
-export async function handleAuth(args: ToolArgs): Promise<CallToolResult> {
-  const clientId = (args.client_id as string) || process.env.TEAMSNAP_CLIENT_ID;
-  const clientSecret = (args.client_secret as string) || process.env.TEAMSNAP_CLIENT_SECRET;
+export async function handleAuth(_args: ToolArgs = {}): Promise<CallToolResult> {
+  // Credentials come from the environment only. They are deliberately not
+  // accepted as tool arguments: anything passed to a tool lands in the chat
+  // transcript, which is no place for an OAuth client secret.
+  const clientId = process.env.TEAMSNAP_CLIENT_ID;
+  const clientSecret = process.env.TEAMSNAP_CLIENT_SECRET;
   if (!clientId || !clientSecret) {
     return error(
-      "Missing client_id or client_secret. Either pass them as arguments or set TEAMSNAP_CLIENT_ID and TEAMSNAP_CLIENT_SECRET."
+      "Missing TeamSnap OAuth credentials. Set TEAMSNAP_CLIENT_ID and TEAMSNAP_CLIENT_SECRET in the server's environment (do not paste the secret into chat)."
     );
   }
   try {

@@ -119,7 +119,12 @@ export class TeamSnapClient {
 let _client: TeamSnapClient = new TeamSnapClient();
 export const teamsnapClient = new Proxy({} as TeamSnapClient, {
   get(_target, prop, _receiver) {
-    return Reflect.get(_client, prop, _client);
+    // Methods must run with the real client as `this`. Returned unbound, a call
+    // like teamsnapClient.reloadCredentials() ran with the proxy as `this`, so
+    // its assignments landed on the proxy's empty target: logout and
+    // re-authentication never reached the client that makes the API calls.
+    const value = Reflect.get(_client, prop, _client);
+    return typeof value === "function" ? value.bind(_client) : value;
   },
 });
 

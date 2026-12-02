@@ -4,15 +4,8 @@ export const tools: Tool[] = [
   {
     name: "teamsnap_auth",
     description:
-      "Authenticate with TeamSnap. Opens a browser window for OAuth login. Credentials are loaded from environment variables (TEAMSNAP_CLIENT_ID, TEAMSNAP_CLIENT_SECRET) or can be passed as arguments.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        client_id: { type: "string", description: "Your TeamSnap OAuth client ID (optional if set in environment)" },
-        client_secret: { type: "string", description: "Your TeamSnap OAuth client secret (optional if set in environment)" },
-      },
-      required: [],
-    },
+      "Authenticate with TeamSnap. Opens a browser window for OAuth login. Credentials are read from the server's environment (TEAMSNAP_CLIENT_ID, TEAMSNAP_CLIENT_SECRET); they are never passed as tool arguments.",
+    inputSchema: { type: "object" as const, properties: {}, required: [] },
   },
   {
     name: "teamsnap_auth_status",

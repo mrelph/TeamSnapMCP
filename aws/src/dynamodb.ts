@@ -47,35 +47,40 @@ export async function clearCredentials(): Promise<void> {
   }));
 }
 
-// Store pending OAuth state for callback verification
+// Pending sign-ins. The key prefix was changed from "oauth#" when the /mcp
+// bearer check was introduced: rows written by earlier versions (which anyone
+// could create through the then-open endpoint) are simply never looked up.
+const PENDING_PREFIX = "pending-v2#";
+const PENDING_TTL_SECONDS = 600;
+
 export async function savePendingAuth(state: string, clientId: string, clientSecret: string): Promise<void> {
   await docClient.send(new PutCommand({
     TableName: TABLE_NAME,
     Item: {
-      userId: `oauth#${state}`,
+      userId: `${PENDING_PREFIX}${state}`,
       clientId,
       clientSecret,
       createdAt: Date.now(),
-      ttl: Math.floor(Date.now() / 1000) + 600, // 10 minute TTL
+      ttl: Math.floor(Date.now() / 1000) + PENDING_TTL_SECONDS,
     },
   }));
 }
 
-export async function getPendingAuth(state: string): Promise<{ clientId: string; clientSecret: string } | null> {
-  const result = await docClient.send(new GetCommand({
+/**
+ * Take a pending sign-in, at most once. The delete returns the row it removed,
+ * so two callbacks racing on the same state cannot both get it. Expiry is
+ * checked here as well: DynamoDB removes expired rows lazily (it can take days),
+ * so the `ttl` attribute alone does not enforce the ten-minute window.
+ */
+export async function consumePendingAuth(state: string): Promise<{ clientId: string; clientSecret: string } | null> {
+  const result = await docClient.send(new DeleteCommand({
     TableName: TABLE_NAME,
-    Key: { userId: `oauth#${state}` },
+    Key: { userId: `${PENDING_PREFIX}${state}` },
+    ReturnValues: "ALL_OLD",
   }));
-  if (!result.Item) return null;
-  return {
-    clientId: result.Item.clientId as string,
-    clientSecret: result.Item.clientSecret as string,
-  };
-}
-
-export async function deletePendingAuth(state: string): Promise<void> {
-  await docClient.send(new DeleteCommand({
-    TableName: TABLE_NAME,
-    Key: { userId: `oauth#${state}` },
-  }));
+  const row = result.Attributes;
+  if (!row) return null;
+  if (typeof row.ttl !== "number" || row.ttl < Math.floor(Date.now() / 1000)) return null;
+  if (typeof row.clientId !== "string" || typeof row.clientSecret !== "string") return null;
+  return { clientId: row.clientId, clientSecret: row.clientSecret };
 }
