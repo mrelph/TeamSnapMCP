@@ -64,7 +64,16 @@ function main() {
   // Check if already configured
   if (config.mcpServers["teamsnap"]) {
     console.log("\n⚠️  TeamSnap MCP is already configured.");
-    console.log("   Current config:", JSON.stringify(config.mcpServers["teamsnap"], null, 2));
+    // Show the entry without its env values: they usually hold the OAuth
+    // client secret, and this output can end up in terminal scrollback or logs.
+    const existing = config.mcpServers["teamsnap"];
+    const redacted = {
+      ...existing,
+      ...(existing.env
+        ? { env: Object.fromEntries(Object.keys(existing.env).map((key) => [key, "<hidden>"])) }
+        : {}),
+    };
+    console.log("   Current config:", JSON.stringify(redacted, null, 2));
 
     const rl = createInterface({
       input: process.stdin,
@@ -86,9 +95,13 @@ function main() {
   addConfig();
 
   function addConfig() {
+    // Keep any env block already there: the local server reads its OAuth
+    // credentials from it, so dropping it would break sign-in.
+    const previousEnv = config.mcpServers!["teamsnap"]?.env;
     config.mcpServers!["teamsnap"] = {
       command: serverCommand,
       args: serverArgs,
+      ...(previousEnv ? { env: previousEnv } : {}),
     };
 
     writeFileSync(configPath, JSON.stringify(config, null, 2));

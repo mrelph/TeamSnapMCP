@@ -19,8 +19,14 @@ describe("tool schemas", () => {
 });
 
 describe("endpoint path builders", () => {
-  it("percent-encode ids so they cannot alter the request path", () => {
-    expect(ENDPOINTS.eventById("12/../teams?x=1")).toBe("/events/12%2F..%2Fteams%3Fx%3D1");
+  it("accept ordinary ids", () => {
     expect(ENDPOINTS.locationById("42")).toBe("/locations/42");
+    expect(ENDPOINTS.eventById("362285015")).toBe("/events/362285015");
+  });
+
+  it("refuse ids that could change the request path", () => {
+    for (const bad of ["..", ".", "12/../teams", "1?x=1", "1#x", "", " 1", "1%2F2"]) {
+      expect(() => ENDPOINTS.eventById(bad), JSON.stringify(bad)).toThrow(/Invalid id/);
+    }
   });
 });

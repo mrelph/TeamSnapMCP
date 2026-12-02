@@ -42,6 +42,8 @@ AWS package (separate, in `aws/`, run `npm install` there first):
 - **Local OAuth callback** needs an HTTPS redirect (tunnel, e.g. cloudflared) on port `8374` (`TEAMSNAP_CALLBACK_PORT`); AWS deploy gives a permanent API Gateway callback instead.
 - **AWS region:** `deploy.cjs` defaults to `us-west-2` (`AWS_REGION` overrides); README examples show `us-east-1`. Confirm the region before deploying.
 - **AWS `/mcp` requires a bearer token:** `aws/src/lambda.ts` rejects requests without `Authorization: Bearer $MCP_AUTH_TOKEN` and fails closed if the variable is unset; `wrapper.ts` sends `TEAMSNAP_MCP_TOKEN`. Never add an unauthenticated route that reaches `handleTool`.
+- **The client proxy binds methods:** `teamsnapClient` forwards to the registered client and binds functions to it. Returning them unbound makes `this` the proxy, and assignments (reload, logout) silently miss the real client.
+- **AWS pending sign-ins** are consumed with a delete that returns the old row (`consumePendingAuth`) and expire by an explicit check; do not go back to get-then-delete or rely on DynamoDB TTL timing.
 - **Never retry `tools/call` in the wrapper** — it may be a write; only `tools/list` is retried.
 - **Escape anything reflected into HTML** (`src/utils/html.ts`) and never log callback query strings (they carry the OAuth code).
 - **Not published to npm:** neither `teamsnap-mcp` nor `@teamsnap/mcp-server` exists on the registry. Don't document `npx` installs for them.

@@ -57,7 +57,7 @@ Add to Claude Desktop config (`~/Library/Application Support/Claude/claude_deskt
 }
 ```
 
-> **Tip:** Use `cloudflared tunnel --url http://localhost:8374` to create an HTTPS callback URL.
+> **Tip:** Use `cloudflared tunnel --url http://127.0.0.1:8374` to create an HTTPS callback URL. The callback listener binds to IPv4 loopback only, so point the tunnel at `127.0.0.1` rather than `localhost`.
 
 #### Option B: npx — not available
 
@@ -68,6 +68,7 @@ Earlier versions of this README suggested `npx -y teamsnap-mcp`. **Do not run th
 Deploy to AWS Lambda for a permanent HTTPS callback URL — no tunnels needed.
 
 ```bash
+npm install && npm run build   # repository root: builds dist/wrapper.js, used below
 cd aws
 npm install
 ```
@@ -83,7 +84,11 @@ export TEAMSNAP_CLIENT_SECRET=your-client-secret
 export MCP_AUTH_TOKEN=$(openssl rand -hex 32)   # optional; generated and printed if unset
 ```
 
-`MCP_AUTH_TOKEN` is the shared secret the Lambda requires on every `/mcp` request. Keep it: the wrapper needs the same value, and re-exporting it keeps the token stable across redeploys.
+`MCP_AUTH_TOKEN` is the shared secret the Lambda requires on every `/mcp` request, and the wrapper needs the same value. How the deploy script picks it:
+
+- If `MCP_AUTH_TOKEN` is exported, that value is used. Export a new one to rotate.
+- Otherwise, on a redeploy, the token already on the Lambda is kept, so clients keep working.
+- Otherwise (first deploy) one is generated. It is printed once if you are at a terminal; when output is captured (CI, a build log) it is not printed, and you read it from the Lambda's configuration instead.
 
 Deploy:
 
@@ -114,6 +119,15 @@ Then configure Claude Desktop to use the **wrapper**, giving it the endpoint and
 ```
 
 > **The API Gateway URL is public.** The bearer token is the only thing between the internet and your team's roster, parent contacts, and the ability to email the team as you. Treat it like a password, and redeploy with a new `MCP_AUTH_TOKEN` if it leaks.
+
+##### Upgrading an existing AWS deployment
+
+Earlier versions left `/mcp` open. Moving to this version changes several things at once:
+
+- **Redeploy, then give the wrapper the token.** Add `TEAMSNAP_MCP_TOKEN` to the wrapper's environment; without it the wrapper exits at startup.
+- **Sign-in links issued before the upgrade stop working.** Run `teamsnap_auth` again if you had one pending.
+- **If you deployed with the old `aws/deploy.sh`** (now removed): it stored credentials under a different key, so run `teamsnap_auth` once to link TeamSnap again. It also attached `AmazonDynamoDBFullAccess` to the Lambda role. The current script reuses an existing role without changing its policies, so detach that managed policy yourself and keep only the table-scoped inline policy.
+- **`/auth` no longer exists.** Sign-in starts from the `teamsnap_auth` tool, which is behind the bearer token.
 
 ### 3. Authenticate
 
@@ -245,7 +259,8 @@ What protects what:
 - **Local OAuth callback** — listens on `127.0.0.1` only, for at most five minutes, and validates the OAuth `state` parameter.
 - **Client secret never travels through chat** — `teamsnap_auth` takes no arguments; credentials come from the server's environment.
 - **AWS endpoint** — every `/mcp` request must carry `Authorization: Bearer <MCP_AUTH_TOKEN>`; the Lambda refuses all MCP requests if no token is configured. The token is a single shared secret: anyone holding it has full use of the server.
-- **AWS OAuth callback** — only completes a sign-in that `teamsnap_auth` started (an authenticated call) within the last 10 minutes; the query string is never logged and nothing from it is echoed unescaped. In DynamoDB the TeamSnap tokens and client secret are stored unencrypted at the application level (DynamoDB's own at-rest encryption applies).
+- **AWS OAuth callback** — only completes a sign-in that `teamsnap_auth` started (an authenticated call) within the last 10 minutes. The pending record is consumed atomically, so a link works once, and its expiry is checked by the Lambda rather than left to DynamoDB's lazy TTL. The Lambda's code never logs the query string, and nothing from it is echoed unescaped. In DynamoDB the TeamSnap tokens and client secret are stored unencrypted at the application level (DynamoDB's own at-rest encryption applies).
+- **Whoever completes a sign-in link is the account that gets linked.** The link is delivered through your MCP client, not bound to a browser. Don't forward it, and check `teamsnap_auth_status` afterwards to confirm the account is yours.
 - **OAuth scope** — the full `read write` scope is requested from TeamSnap.
 - **Write rails are advisory** — `preview` and `confirm` are arguments the model supplies, so they guard against accidents, not against a model that decides to pass `preview: false, confirm: true`. Keep your MCP client's per-call approval prompt enabled for the write tools.
 - **The wrapper never retries tool calls** — only `tools/list` is retried, so a lost response can't turn into a duplicate announcement.

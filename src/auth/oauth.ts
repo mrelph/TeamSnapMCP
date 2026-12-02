@@ -75,6 +75,17 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
         const returnedState = url.searchParams.get("state");
         const error = url.searchParams.get("error");
 
+        // Only a callback carrying the state we issued belongs to this
+        // sign-in. Anything else (a scanner hitting the tunnel, a stale tab) is
+        // answered and ignored: it must not be able to cancel a login that is
+        // still in progress. The listener stays up until the real callback
+        // arrives or the five-minute timeout fires.
+        if (returnedState !== state) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("Unknown or missing state. Start again from teamsnap_auth.");
+          return;
+        }
+
         if (error) {
           res.writeHead(400, { "Content-Type": "text/html" });
           res.end(`
@@ -86,23 +97,15 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
               </body>
             </html>
           `);
-          server.close();
+          shutdown();
           reject(new Error(`OAuth error: ${error}`));
           return;
         }
 
-        if (returnedState !== state) {
-          res.writeHead(400);
-          res.end("State mismatch - possible CSRF attack");
-          server.close();
-          reject(new Error("State mismatch"));
-          return;
-        }
-
         if (!code) {
-          res.writeHead(400);
+          res.writeHead(400, { "Content-Type": "text/plain" });
           res.end("No authorization code received");
-          server.close();
+          shutdown();
           reject(new Error("No authorization code"));
           return;
         }
@@ -145,7 +148,7 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
             </html>
           `);
 
-          server.close();
+          shutdown();
           resolve(credentials);
         } catch (err) {
           res.writeHead(500, { "Content-Type": "text/html" });
@@ -158,10 +161,17 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
               </body>
             </html>
           `);
-          server.close();
+          shutdown();
           reject(err);
         }
       });
+
+      // Stop listening and drop idle keep-alive connections, so a browser tab
+      // that still holds a connection cannot reach a finished sign-in's handler.
+      function shutdown(): void {
+        server.close();
+        server.closeAllConnections?.();
+      }
 
       server.on("error", (err) => {
         reject(new Error(`OAuth callback server failed: ${err.message}`));
@@ -174,7 +184,7 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<{
 
       // Timeout after 5 minutes
       const timeout = setTimeout(() => {
-        server.close();
+        shutdown();
         reject(new Error("OAuth flow timed out after 5 minutes"));
       }, 5 * 60 * 1000);
       timeout.unref();

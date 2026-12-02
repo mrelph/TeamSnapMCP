@@ -9,8 +9,7 @@ import {
   loadCredentials,
   clearCredentials,
   savePendingAuth,
-  getPendingAuth,
-  deletePendingAuth,
+  consumePendingAuth,
 } from "./dynamodb.js";
 import { _setTeamSnapClient } from "../../src/api/client.js";
 import { escapeHtml } from "../../src/utils/html.js";
@@ -139,13 +138,12 @@ async function handleCallback(event: APIGatewayProxyEventV2): Promise<APIGateway
   }
 
   // The state must match a login that teamsnap_auth started (an authenticated
-  // MCP call) within the last 10 minutes. Without this, anyone could finish an
+  // MCP call) within the last 10 minutes, and it is consumed atomically. Without this, anyone could finish an
   // OAuth flow against this endpoint and bind their own TeamSnap account to it.
-  const pending = await getPendingAuth(state);
+  const pending = await consumePendingAuth(state);
   if (!pending) {
-    return htmlPage(400, "Authentication Failed", "This sign-in link is unknown or has expired. Run teamsnap_auth again.");
+    return htmlPage(400, "Authentication Failed", "This sign-in link is unknown, already used, or has expired. Run teamsnap_auth again.");
   }
-  await deletePendingAuth(state);
   const { clientId, clientSecret } = pending;
 
   const baseUrl = getBaseUrl(event);
@@ -254,6 +252,13 @@ async function handleMCP(event: APIGatewayProxyEventV2): Promise<APIGatewayProxy
       statusCode: 400,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }),
+    };
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return {
+      statusCode: 400,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }),
     };
   }
   const { method, params, id } = body;

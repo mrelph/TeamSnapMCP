@@ -22,14 +22,14 @@ const ROLE_NAME = "teamsnap-mcp-lambda-role";
 const API_NAME = "teamsnap-mcp-api";
 
 // Shared secret the Lambda requires as `Authorization: Bearer <token>` on every
-// /mcp request. Reuse the same value across deploys by exporting
-// MCP_AUTH_TOKEN; otherwise a new one is generated and printed once at the end.
-const MCP_AUTH_TOKEN_PROVIDED = Boolean(process.env.MCP_AUTH_TOKEN);
-const MCP_AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || randomBytes(32).toString("hex");
-if (MCP_AUTH_TOKEN.length < 32) {
+// /mcp request. Resolved in deployLambda(): an exported MCP_AUTH_TOKEN wins,
+// otherwise the token already on the deployed Lambda is kept (so a redeploy
+// never silently rotates it and strands clients), otherwise one is generated.
+if (process.env.MCP_AUTH_TOKEN && process.env.MCP_AUTH_TOKEN.length < 32) {
   console.error("MCP_AUTH_TOKEN must be at least 32 characters.");
   process.exit(1);
 }
+let authToken = null; // { token, source: "provided" | "kept" | "generated" }
 
 const dynamodb = new DynamoDBClient({ region: REGION });
 const iam = new IAMClient({ region: REGION });
@@ -160,8 +160,39 @@ async function buildLambda() {
   console.log("  Build complete");
 }
 
+async function resolveAuthToken() {
+  if (process.env.MCP_AUTH_TOKEN) {
+    return { token: process.env.MCP_AUTH_TOKEN, source: "provided" };
+  }
+  try {
+    const { Configuration } = await lambda.send(new GetFunctionCommand({ FunctionName: FUNCTION_NAME }));
+    const existing = Configuration?.Environment?.Variables?.MCP_AUTH_TOKEN;
+    if (existing && existing.length >= 32) return { token: existing, source: "kept" };
+  } catch (err) {
+    if (err.name !== "ResourceNotFoundException") throw err;
+  }
+  return { token: randomBytes(32).toString("hex"), source: "generated" };
+}
+
+// A configuration update is refused while a code update is still in progress,
+// so wait for the function to settle instead of sleeping a fixed time.
+async function waitForLambdaUpdate() {
+  for (let i = 0; i < 60; i++) {
+    const { Configuration } = await lambda.send(new GetFunctionCommand({ FunctionName: FUNCTION_NAME }));
+    const status = Configuration?.LastUpdateStatus;
+    if (status === "Successful") return;
+    if (status === "Failed") {
+      throw new Error(`Lambda update failed: ${Configuration?.LastUpdateStatusReason || "unknown reason"}`);
+    }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  throw new Error("Timed out waiting for the Lambda update to finish");
+}
+
 async function deployLambda(roleArn) {
   console.log("Deploying Lambda...");
+
+  authToken = await resolveAuthToken();
 
   const zipFile = readFileSync(join(PROJECT_ROOT, "lambda.zip"));
 
@@ -177,7 +208,7 @@ async function deployLambda(roleArn) {
         DYNAMODB_TABLE: TABLE_NAME,
         TEAMSNAP_CLIENT_ID: process.env.TEAMSNAP_CLIENT_ID || "",
         TEAMSNAP_CLIENT_SECRET: process.env.TEAMSNAP_CLIENT_SECRET || "",
-        MCP_AUTH_TOKEN: MCP_AUTH_TOKEN,
+        MCP_AUTH_TOKEN: authToken.token,
       }
     }
   };
@@ -192,8 +223,7 @@ async function deployLambda(roleArn) {
     }));
     console.log("  Code updated");
 
-    // Wait a moment for update to complete
-    await new Promise(r => setTimeout(r, 5000));
+    await waitForLambdaUpdate();
 
     await lambda.send(new UpdateFunctionConfigurationCommand(config));
     console.log("  Config updated");
@@ -319,12 +349,23 @@ async function main() {
   console.log(`   1. Update TeamSnap app redirect URI to: ${endpoint}/callback`);
   console.log(`   2. Configure Claude Desktop with the MCP endpoint`);
   console.log(`   3. Set TEAMSNAP_MCP_TOKEN in the wrapper's env to the MCP auth token`);
-  if (MCP_AUTH_TOKEN_PROVIDED) {
+  if (authToken.source === "provided") {
     console.log(`\n🔑 MCP auth token: using the MCP_AUTH_TOKEN you provided.`);
+  } else if (authToken.source === "kept") {
+    console.log(`\n🔑 MCP auth token: unchanged (kept the token already on the Lambda).`);
+    console.log(`   To rotate it, export a new MCP_AUTH_TOKEN and deploy again.`);
+  } else if (process.stdout.isTTY) {
+    console.log(`\n🔑 MCP auth token (generated, shown once; save it now):`);
+    console.log(`   ${authToken.token}`);
   } else {
-    console.log(`\n🔑 MCP auth token (generated, shown once; export MCP_AUTH_TOKEN to keep it across deploys):`);
-    console.log(`   ${MCP_AUTH_TOKEN}`);
+    // Not a terminal: this output is probably being captured in a build log,
+    // so don't write a full-access credential into it.
+    console.log(`\n🔑 MCP auth token: generated, but not printed because output is not a terminal.`);
+    console.log(`   Read MCP_AUTH_TOKEN from the Lambda's configuration, or export one and deploy again.`);
   }
 }
 
-main().catch(console.error);
+main().catch(err => {
+  console.error("Deployment failed:", err);
+  process.exit(1);
+});
