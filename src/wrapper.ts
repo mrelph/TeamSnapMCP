@@ -14,6 +14,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { createRemoteCaller, RemoteAuthError } from "./utils/remoteCall.js";
 
 function getEndpoint(): string {
   const endpoint = process.env.TEAMSNAP_MCP_ENDPOINT;
@@ -44,77 +45,7 @@ if (!AWS_MCP_ENDPOINT.startsWith("https://")) {
   process.exit(1);
 }
 
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 2000;
-const FETCH_TIMEOUT_MS = 30000;
-
-interface MCPResponse {
-  jsonrpc: string;
-  id: number;
-  result?: unknown;
-  error?: { code: number; message: string };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function callRemoteMCP(
-  method: string,
-  params?: unknown,
-  { retry = false }: { retry?: boolean } = {}
-): Promise<unknown> {
-  let lastError: Error | undefined;
-  // Only idempotent calls are retried. tools/call may be a write (send an
-  // announcement, create an event): if the first attempt reached TeamSnap but
-  // the response was lost, a blind retry would send it twice.
-  const attempts = retry ? MAX_RETRIES : 1;
-
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-      const response = await fetch(AWS_MCP_ENDPOINT, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${AWS_MCP_TOKEN}`,
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: Date.now(),
-          method,
-          params,
-        }),
-      });
-
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        throw new Error(`MCP request failed: ${response.status} ${response.statusText}`);
-      }
-
-      const data = await response.json() as MCPResponse;
-
-      if (data.error) {
-        throw new Error(data.error.message);
-      }
-
-      return data.result;
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      console.error(`Attempt ${attempt + 1}/${attempts} failed for ${method}: ${lastError.message}`);
-
-      if (attempt < attempts - 1) {
-        await sleep(RETRY_DELAY_MS * (attempt + 1));
-      }
-    }
-  }
-
-  throw lastError;
-}
+const callRemoteMCP = createRemoteCaller({ endpoint: AWS_MCP_ENDPOINT, token: AWS_MCP_TOKEN });
 
 const server = new Server(
   {
@@ -134,6 +65,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     const result = await callRemoteMCP("tools/list", undefined, { retry: true }) as { tools: unknown[] };
     return result;
   } catch (error) {
+    // A refused token must be visible to the user. An empty tool list would
+    // look like a healthy server that simply has no tools.
+    if (error instanceof RemoteAuthError) throw error;
     console.error("tools/list failed after retries:", error);
     // Return empty tools list so the server stays alive
     return { tools: [] };
