@@ -10,7 +10,7 @@ MCP client ──OAuth 2.1──▶ Worker ──GitHub sign-in──▶ is it A
                             └─ /mcp (bearer token issued by this Worker) ──▶ TeamSnap API
 ```
 
-> **Status:** covered by tests that run in the Workers runtime with GitHub and TeamSnap mocked. It has not yet been run against a deployed Worker or the live TeamSnap API. Expect to find rough edges on first deploy.
+> **Status:** deployed and used end to end once: added to Claude as a custom connector, signed in through GitHub, linked to TeamSnap, and read live team data. The write tools have not been exercised against the live TeamSnap API from this deployment. The test suite runs in the Workers runtime with GitHub and TeamSnap mocked.
 
 ## What you need
 
